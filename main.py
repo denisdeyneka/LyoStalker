@@ -47,6 +47,11 @@ selection_vars = {}
 logger_vars = {}
 
 current_record_time = None
+history_header_canvas = None
+history_header_inner = None
+history_header_window = None
+history_header_labels = {}
+history_header_columns = ()
 
 esp32_status = "Запуск"
 com_status = "Відключено"
@@ -413,9 +418,9 @@ def sensor_header(mac):
     else:
         voltage_text = "Батарея: —"
 
-    placement = "У продукті" if registrar_metadata.get(mac, {}).get("in_product") else "Не в продукті"
+    placement = "У продукті" if registrar_metadata.get(mac, {}).get("in_product") else "   "
 
-    return f"{device_id}\n{rssi_text}\n{voltage_text}\n{placement}\n{status}"
+    return f"{device_id}\n{rssi_text}\n{voltage_text}\n{placement}"
 
 
 def allocate_cycle_id():
@@ -464,7 +469,7 @@ def continue_to_scan():
     product = product_vars["product"].get().strip()
     batch = product_vars["batch"].get().strip()
     if not product or not batch:
-        messagebox.showwarning("Інформація про завантаження", "Заповніть препарат і серію.")
+        messagebox.showwarning("Інформація про завантаження", "Необхідно обов'язково внести дані про препарат і серію.")
         return
 
     global process_metadata
@@ -729,12 +734,12 @@ def start_measurement():
     history.clear()
     current_record_time = None
 
-    monitor_cycle_label.config(text=f"ID циклу: {process_metadata['cycle_id']}")
-    monitor_product_label.config(
-        text=f"Препарат: {process_metadata['product']} · Серія: {process_metadata['batch']}"
-    )
-    monitor_started_label.config(
-        text=f"Початок: {process_started_at:%d.%m.%Y %H:%M:%S}"
+    monitor_info_label.config(
+        text=(
+            f"ID циклу: {process_metadata['cycle_id']}\n"
+            f"Препарат: {process_metadata['product']} · Серія: {process_metadata['batch']}\n"
+            f"Початок: {process_started_at:%d.%m.%Y %H:%M:%S}"
+        )
     )
 
     show_page(monitor_page)
@@ -1064,6 +1069,58 @@ def get_columns():
     return ["date", "time"] + selected_macs + [ADD_COLUMN]
 
 
+def refresh_history_header():
+
+    global history_header_labels
+    global history_header_columns
+
+    columns = tuple(get_columns())
+    if columns != history_header_columns:
+        for widget in history_header_inner.winfo_children():
+            widget.destroy()
+        history_header_labels = {}
+        widths = {"date": 100, "time": 100, ADD_COLUMN: 190}
+        for mac in selected_macs:
+            widths[mac] = 205
+
+        for column in columns:
+            width = widths[column]
+            cell = ttk.Frame(history_header_inner, width=width, height=104)
+            cell.pack(side="left", fill="y")
+            cell.pack_propagate(False)
+            label = ttk.Label(
+                cell,
+                text="",
+                anchor="center",
+                justify="center",
+                font=("Arial", 10, "bold"),
+                padding=(4, 3)
+            )
+            label.pack(fill="both", expand=True)
+            history_header_labels[column] = label
+
+        history_header_columns = columns
+        total_width = sum(widths.values())
+        history_header_canvas.itemconfigure(
+            history_header_window,
+            width=total_width,
+            height=104
+        )
+        history_header_canvas.configure(
+            scrollregion=(0, 0, total_width, 104)
+        )
+
+    texts = {
+        "date": "Дата",
+        "time": "Час",
+        ADD_COLUMN: "＋ Додати регістратор",
+    }
+    for mac in selected_macs:
+        texts[mac] = sensor_header(mac)
+    for column, label in history_header_labels.items():
+        label.configure(text=texts.get(column, ""))
+
+
 # ==========================================================
 # ОСНОВНАЯ ТАБЛИЦА ИСТОРИИ
 # ==========================================================
@@ -1076,6 +1133,7 @@ def refresh_history_table():
     columns = get_columns()
 
     tree_history["columns"] = columns
+    refresh_history_header()
 
     tree_history.heading(
         "date",
@@ -1112,8 +1170,8 @@ def refresh_history_table():
 
         tree_history.column(
             mac,
-            width=175,
-            minwidth=175,
+            width=205,
+            minwidth=205,
             stretch=False,
             anchor="center"
         )
@@ -1209,8 +1267,8 @@ def refresh_live_table():
 
         tree_live.column(
             mac,
-            width=175,
-            minwidth=175,
+            width=205,
+            minwidth=205,
             stretch=False,
             anchor="center"
         )
@@ -1312,11 +1370,13 @@ def scroll_both(*args):
 
     tree_history.xview(*args)
     tree_live.xview(*args)
+    history_header_canvas.xview(*args)
 
 
 def update_scrollbar(first, last):
 
     scrollbar_x.set(first, last)
+    history_header_canvas.xview_moveto(first)
 
 
 # ==========================================================
@@ -1397,8 +1457,8 @@ style.configure(
 
 style.configure(
     "Treeview.Heading",
-    font=("Arial", 12, "bold"),
-    padding=(5, 14)
+    font=("Arial", 11, "bold"),
+    padding=(5, 18)
 )
 
 style.configure(
@@ -1787,27 +1847,22 @@ except tk.TclError:
     logo_label = ttk.Label(
         top_frame, text="БІОЛІК ФАРМА", font=("Arial", 15, "bold"), foreground="#1765B3"
     )
-logo_label.pack(side="left", padx=(0, 25))
+top_frame.columnconfigure(1, weight=1)
+logo_label.grid(row=0, column=0, sticky="w", padx=(0, 25))
 
-cycle_header_frame = ttk.Frame(top_frame)
-cycle_header_frame.pack(side="left", fill="x", expand=True)
-monitor_cycle_label = ttk.Label(
-    cycle_header_frame, text="ID циклу: —", font=("Arial", 12, "bold")
+monitor_info_label = ttk.Label(
+    top_frame,
+    text="ID циклу: —\nПрепарат: —\nПочаток: —",
+    font=("Arial", 12),
+    justify="center",
+    anchor="center"
 )
-monitor_cycle_label.pack(anchor="center")
-monitor_product_label = ttk.Label(
-    cycle_header_frame, text="Препарат: — · Серія: —", font=("Arial", 12)
-)
-monitor_product_label.pack(anchor="center")
-monitor_started_label = ttk.Label(
-    cycle_header_frame, text="Початок: —", font=("Arial", 11)
-)
-monitor_started_label.pack(anchor="center")
+monitor_info_label.grid(row=0, column=1, sticky="ew")
 
 version_label = ttk.Label(
     top_frame, text=f"LyoStalker v{APP_VERSION}", font=("Arial", 12, "bold")
 )
-version_label.pack(side="right", padx=(20, 0))
+version_label.grid(row=0, column=2, sticky="e", padx=(20, 0))
 
 
 # ==========================================================
@@ -1826,10 +1881,22 @@ history_frame.pack(
 tree_history = ttk.Treeview(
     history_frame,
     columns=("date", "time"),
-    show="headings"
+    show=""
 )
 tree_history.tag_configure("row_even", background="#FFFFFF")
-tree_history.tag_configure("row_odd", background="#F5F6F7")
+tree_history.tag_configure("row_odd", background="#F2F3F5")
+
+history_header_canvas = tk.Canvas(
+    history_frame,
+    height=104,
+    highlightthickness=0,
+    background="#FFFFFF"
+)
+history_header_inner = ttk.Frame(history_header_canvas)
+history_header_window = history_header_canvas.create_window(
+    (0, 0), window=history_header_inner, anchor="nw"
+)
+history_header_canvas.pack(fill="x", expand=False)
 
 tree_history.heading(
     "date",
