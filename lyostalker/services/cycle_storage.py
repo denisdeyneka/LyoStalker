@@ -1,0 +1,79 @@
+"""Local JSON cycle archive, CSV export and HTML report generation."""
+
+import csv
+import html
+import json
+import os
+from datetime import datetime
+from pathlib import Path
+import webbrowser
+
+
+class CycleStorage:
+    def __init__(self, project_dir: Path) -> None:
+        self.project_dir = project_dir
+        self.cycles_dir = project_dir / "cycles"
+        self.counter_path = project_dir / ".lyostalker_cycle_counter.json"
+
+    def allocate_cycle_id(self) -> str:
+        counter = 0
+        try:
+            if self.counter_path.exists():
+                saved_counter = json.loads(self.counter_path.read_text(encoding="utf-8"))
+                counter = int(saved_counter.get("counter", 0))
+        except (OSError, ValueError, json.JSONDecodeError, AttributeError):
+            counter = 0
+
+        if self.cycles_dir.exists():
+            for cycle_file in self.cycles_dir.glob("cycle_*.json"):
+                try:
+                    cycle = json.loads(cycle_file.read_text(encoding="utf-8"))
+                    cycle_id = cycle.get("metadata", {}).get("cycle_id", "")
+                    counter = max(counter, int(cycle_id.rsplit("-", 1)[-1]))
+                except (OSError, ValueError, json.JSONDecodeError, AttributeError):
+                    continue
+
+        counter += 1
+        temporary_path = self.counter_path.with_suffix(".tmp")
+        temporary_path.write_text(json.dumps({"counter": counter}, indent=2), encoding="utf-8")
+        os.replace(temporary_path, self.counter_path)
+        return f"LYO-{datetime.now():%Y}-{counter:06d}"
+
+    def save_cycle(self, cycle: dict) -> Path:
+        self.cycles_dir.mkdir(exist_ok=True)
+        cycle_id = cycle["metadata"]["cycle_id"]
+        path = self.cycles_dir / f"cycle_{cycle_id}.json"
+        path.write_text(json.dumps(cycle, ensure_ascii=False, indent=2), encoding="utf-8")
+        return path
+
+    @staticmethod
+    def export_csv(cycle: dict, path: str | Path) -> None:
+        with open(path, "w", newline="", encoding="utf-8-sig") as output:
+            writer = csv.writer(output, delimiter=";")
+            registrars = cycle["registrars"]
+            writer.writerow(["Дата", "Час"] + [logger["label"] for logger in registrars])
+            for record in cycle["records"]:
+                timestamp = datetime.fromisoformat(record["time"])
+                writer.writerow(
+                    [timestamp.strftime("%d.%m.%Y"), timestamp.strftime("%H:%M:%S")]
+                    + [record["values"].get(logger["mac"], "") for logger in registrars]
+                )
+
+    def open_html_report(self, cycle: dict, summary: list[tuple[str, str]]) -> Path:
+        rows = "".join(
+            f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
+            for label, value in summary
+        )
+        report = (
+            "<!doctype html><meta charset='utf-8'><title>LyoStalker — звіт</title>"
+            "<style>body{font:16px Arial;max-width:760px;margin:40px auto;color:#222}"
+            "h1{color:#1765b3}table{border-collapse:collapse;width:100%}"
+            "th,td{padding:10px;border-bottom:1px solid #ddd;text-align:left}</style>"
+            "<h1>Звіт про процес ліофілізації</h1><table>" + rows + "</table>"
+        )
+        self.cycles_dir.mkdir(exist_ok=True)
+        path = self.cycles_dir / f"report_{cycle['metadata']['cycle_id']}.html"
+        path.write_text(report, encoding="utf-8")
+        webbrowser.open(path.as_uri())
+        return path
+

@@ -1,0 +1,233 @@
+"""Main measurement screen and its temperature tables."""
+
+import tkinter as tk
+from tkinter import ttk
+from pathlib import Path
+
+from lyostalker.config import APP_VERSION
+
+
+ADD_COLUMN = "add_logger"
+
+
+class MonitorScreen(ttk.Frame):
+    DATE_WIDTH = 100
+    TIME_WIDTH = 100
+    LOGGER_WIDTH = 205
+    ADD_WIDTH = 190
+    HEADER_HEIGHT = 104
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        project_dir: Path,
+        on_stop,
+        on_report,
+        on_export,
+        on_settings,
+        on_add_logger,
+    ) -> None:
+        super().__init__(parent)
+        self.on_add_logger = on_add_logger
+        self.selected_macs: list[str] = []
+        self.header_labels: dict[str, ttk.Widget] = {}
+        self.header_columns: tuple[str, ...] = ()
+        self.header_widths: dict[str, int] = {}
+
+        self.top_frame = ttk.Frame(self)
+        self.top_frame.pack(fill="x", padx=12, pady=(12, 10))
+        self._create_header(project_dir)
+
+        self.history_frame = ttk.Frame(self)
+        self.history_frame.pack(fill="both", expand=True, padx=10, pady=5)
+
+        self.tree_history = ttk.Treeview(
+            self.history_frame,
+            columns=("date", "time"),
+            show="",
+        )
+        self.tree_history.tag_configure("row_even", background="#FFFFFF")
+        self.tree_history.tag_configure("row_odd", background="#F2F3F5")
+
+        self.header_canvas = tk.Canvas(
+            self.history_frame,
+            height=self.HEADER_HEIGHT,
+            highlightthickness=0,
+            background="#FFFFFF",
+        )
+        self.header_inner = ttk.Frame(self.header_canvas)
+        self.header_window = self.header_canvas.create_window((0, 0), window=self.header_inner, anchor="nw")
+        self.header_canvas.pack(fill="x", expand=False)
+        self.tree_history.pack(fill="both", expand=True)
+
+        self.live_frame = ttk.LabelFrame(self, text="Поточні значення")
+        self.live_frame.pack(fill="x", padx=10, pady=(5, 5))
+        self.tree_live = ttk.Treeview(
+            self.live_frame,
+            columns=("date", "time"),
+            show="",
+            height=1,
+            style="Live.Treeview",
+        )
+        self.tree_live.pack(fill="x")
+        self._configure_columns(["date", "time"])
+
+        self.scrollbar_x = ttk.Scrollbar(self, orient="horizontal", command=self.scroll_both)
+        self.scrollbar_x.pack(fill="x", padx=10, pady=(0, 5))
+        self.tree_history.configure(xscrollcommand=self.update_scrollbar)
+        self.tree_live.configure(xscrollcommand=self.update_scrollbar)
+
+        buttons = ttk.Frame(self)
+        buttons.pack(fill="x", padx=10, pady=(5, 8))
+        ttk.Button(buttons, text="Зупинити вимірювання", style="Action.TButton", command=on_stop).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(buttons, text="Сформувати звіт", style="Action.TButton", command=on_report).pack(
+            side="left", padx=8
+        )
+        ttk.Button(buttons, text="Експорт даних", style="Action.TButton", command=on_export).pack(
+            side="left", padx=8
+        )
+        ttk.Button(buttons, text="Налаштування", style="Action.TButton", command=on_settings).pack(
+            side="left", padx=8
+        )
+
+        self.connection_label = ttk.Label(self, text="", anchor="w", font=("Arial", 12))
+        self.connection_label.pack(fill="x", padx=12, pady=3)
+        self.counters_label = ttk.Label(self, text="", anchor="w", font=("Arial", 12))
+        self.counters_label.pack(fill="x", padx=12, pady=(3, 8))
+
+    def _create_header(self, project_dir: Path) -> None:
+        logo_path = project_dir / "img" / "BLF_Logo.png"
+        try:
+            self.company_logo = tk.PhotoImage(file=str(logo_path))
+            shrink_factor = max(1, (self.company_logo.width() + 159) // 160)
+            if shrink_factor > 1:
+                self.company_logo = self.company_logo.subsample(shrink_factor, shrink_factor)
+            logo = ttk.Label(self.top_frame, image=self.company_logo)
+        except tk.TclError:
+            logo = ttk.Label(
+                self.top_frame,
+                text="БІОЛІК ФАРМА",
+                font=("Arial", 15, "bold"),
+                foreground="#1765B3",
+            )
+        self.top_frame.columnconfigure(1, weight=1)
+        logo.grid(row=0, column=0, sticky="w", padx=(0, 25))
+        self.cycle_info_label = ttk.Label(
+            self.top_frame,
+            text="ID циклу: —\nПрепарат: —\nПочаток: —",
+            font=("Arial", 12),
+            justify="center",
+            anchor="center",
+        )
+        self.cycle_info_label.grid(row=0, column=1, sticky="ew")
+        ttk.Label(
+            self.top_frame,
+            text=f"LyoStalker v{APP_VERSION}",
+            font=("Arial", 12, "bold"),
+        ).grid(row=0, column=2, sticky="e", padx=(20, 0))
+
+    def set_cycle(self, metadata: dict[str, str], started_at) -> None:
+        self.cycle_info_label.configure(
+            text=(
+                f"ID циклу: {metadata['cycle_id']}\n"
+                f"Препарат: {metadata['product']} · Серія: {metadata['batch']}\n"
+                f"Початок: {started_at:%d.%m.%Y %H:%M:%S}"
+            )
+        )
+
+    def set_selected_loggers(self, selected_macs: list[str]) -> None:
+        self.selected_macs = list(selected_macs)
+        columns = ["date", "time"] + self.selected_macs + [ADD_COLUMN]
+        self.tree_history["columns"] = columns
+        self.tree_live["columns"] = columns
+        self._configure_columns(columns)
+        for item in self.tree_history.get_children():
+            self.tree_history.delete(item)
+        for item in self.tree_live.get_children():
+            self.tree_live.delete(item)
+
+    def _configure_columns(self, columns: list[str]) -> None:
+        widths = {"date": self.DATE_WIDTH, "time": self.TIME_WIDTH, ADD_COLUMN: self.ADD_WIDTH}
+        widths.update({mac: self.LOGGER_WIDTH for mac in self.selected_macs})
+        self.header_widths = widths
+        for tree in (self.tree_history, self.tree_live):
+            for column in columns:
+                width = widths.get(column, self.LOGGER_WIDTH)
+                tree.column(column, width=width, minwidth=width, stretch=False, anchor="center")
+
+        if tuple(columns) != self.header_columns:
+            for widget in self.header_inner.winfo_children():
+                widget.destroy()
+            self.header_labels = {}
+            for column in columns:
+                width = widths.get(column, self.LOGGER_WIDTH)
+                cell = ttk.Frame(self.header_inner, width=width, height=self.HEADER_HEIGHT)
+                cell.pack(side="left", fill="y")
+                cell.pack_propagate(False)
+                if column == ADD_COLUMN:
+                    label = ttk.Button(
+                        cell,
+                        text="＋ Додати регістратор",
+                        command=self.on_add_logger,
+                    )
+                else:
+                    label = ttk.Label(
+                        cell,
+                        text="",
+                        anchor="center",
+                        justify="center",
+                        font=("Arial", 10, "bold"),
+                        padding=(4, 3),
+                    )
+                label.pack(fill="both", expand=True)
+                self.header_labels[column] = label
+            self.header_columns = tuple(columns)
+
+        total_width = sum(widths.get(column, self.LOGGER_WIDTH) for column in columns)
+        self.header_canvas.itemconfigure(self.header_window, width=total_width, height=self.HEADER_HEIGHT)
+        self.header_canvas.configure(scrollregion=(0, 0, total_width, self.HEADER_HEIGHT))
+
+    def render(
+        self,
+        header_texts: dict[str, str],
+        history: list,
+        live_values: list[str],
+        connection_text: str,
+        counters_text: str,
+    ) -> None:
+        for column, label in self.header_labels.items():
+            label.configure(text=header_texts.get(column, ""))
+        for item in self.tree_history.get_children():
+            self.tree_history.delete(item)
+        for row_index, record in enumerate(history):
+            values = [record.time.strftime("%d.%m.%Y"), record.time.strftime("%H:%M:%S")]
+            values.extend(
+                "" if record.values.get(mac) is None else f"{record.values[mac]:.1f} °C"
+                for mac in self.selected_macs
+            )
+            values.append("")
+            self.tree_history.insert(
+                "", "end", values=values,
+                tags=("row_odd" if row_index % 2 else "row_even",),
+            )
+        rows = self.tree_history.get_children()
+        if rows:
+            self.tree_history.see(rows[-1])
+
+        for item in self.tree_live.get_children():
+            self.tree_live.delete(item)
+        self.tree_live.insert("", "end", values=live_values)
+        self.connection_label.configure(text=connection_text)
+        self.counters_label.configure(text=counters_text)
+
+    def scroll_both(self, *args) -> None:
+        self.tree_history.xview(*args)
+        self.tree_live.xview(*args)
+        self.header_canvas.xview(*args)
+
+    def update_scrollbar(self, first: str, last: str) -> None:
+        self.scrollbar_x.set(first, last)
+        self.header_canvas.xview_moveto(first)
+

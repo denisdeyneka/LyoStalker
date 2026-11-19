@@ -19,9 +19,23 @@ LyoStalker — настольное приложение для монитори
 
 ```text
 .
-├── main.py                                  # GUI, чтение COM-порта, разбор данных и циклы измерений
+├── main.py                                  # точка входа: запуск приложения
 ├── img/BLF_Logo.png                         # логотип в окне мониторинга
 ├── cycles/                                  # автоматически сохранённые завершённые циклы
+├── lyostalker/
+│   ├── app.py                                # состояние приложения, сценарии и переходы экранов
+│   ├── config.py                             # COM-порт, интервалы и версия
+│   ├── models.py                             # модели логера, цикла и записи истории
+│   ├── screens/
+│   │   ├── welcome.py                        # приветственный экран
+│   │   ├── load_info.py                      # информация о загрузке
+│   │   ├── logger_selection.py               # поиск и выбор логеров
+│   │   ├── monitor.py                        # шапка и таблицы мониторинга
+│   │   └── completed_cycle.py                # итог цикла и график
+│   └── services/
+│       ├── ble_protocol.py                   # декодирование BLE Manufacturer Data
+│       ├── serial_reader.py                  # чтение сообщений по COM-порту
+│       └── cycle_storage.py                  # ID, JSON-архив, CSV и HTML-отчёт
 └── ESP32_Receiver/
     └── LyoStalker_Receiver/
         ├── platformio.ini                   # конфигурация сборки PlatformIO
@@ -39,11 +53,12 @@ Python-приложение читает Serial со скоростью 115200 �
 Нужен Python 3 и доступный в системе Tkinter (обычно входит в установщик Python для Windows). Установите зависимость для последовательного порта:
 
 ```powershell
-python -m pip install pyserial
-python main.py
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install pyserial
+.\.venv\Scripts\python.exe main.py
 ```
 
-COM-порт задаётся константой `COM_PORT` в начале `main.py`; по умолчанию используется `COM8`. Перед запуском измените её на порт, которому назначена ESP32 в вашей системе. Скорость порта (`BAUD_RATE`) должна совпадать со скоростью Serial в прошивке — `115200`.
+COM-порт и скорость задаются в `lyostalker/config.py`; по умолчанию используется `COM8` и `115200` бод. Укажите порт, которому назначена ESP32 в вашей системе.
 
 ## Сборка и загрузка прошивки
 
@@ -60,4 +75,14 @@ pio device monitor --baud 115200
 
 ## Основные настройки
 
-В `main.py` находятся настройки COM-порта, таймаута неактивности (`OFFLINE_TIMEOUT`), интервала записи (`RECORD_INTERVAL`), максимального размера истории (`MAX_HISTORY_RECORDS`) и времени поиска (`SCAN_DURATION`). Параметры BLE-сканирования и Serial находятся в `ESP32_Receiver/LyoStalker_Receiver/src/main.cpp`.
+В `lyostalker/config.py` находятся настройки COM-порта, версии приложения, таймаута неактивности, интервала записи, максимального размера истории и времени поиска. Разметка каждого экрана находится в отдельном файле внутри `lyostalker/screens/`. Параметры BLE-сканирования и Serial находятся в `ESP32_Receiver/LyoStalker_Receiver/src/main.cpp`.
+
+## Где менять интерфейс
+
+- приветствие — `lyostalker/screens/welcome.py`;
+- данные о препарате и серии — `lyostalker/screens/load_info.py`;
+- поиск, поля расположения, полки и заметки логеров — `lyostalker/screens/logger_selection.py`;
+- шапка, заголовки датчиков, таблица и кнопки измерения — `lyostalker/screens/monitor.py`;
+- сводка завершённого цикла — `lyostalker/screens/completed_cycle.py`.
+
+`lyostalker/app.py` переключает экраны и передаёт им данные. Поэтому обычные изменения расположения и внешнего вида делаются в файле соответствующего экрана; логику приёма BLE и COM-порта менять для этого не нужно.

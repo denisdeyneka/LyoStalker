@@ -1,0 +1,2 @@
+"""LyoStalker desktop application."""
+
