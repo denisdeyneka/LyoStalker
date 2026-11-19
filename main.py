@@ -27,7 +27,8 @@ GUI_UPDATE_MS = 200
 RECORD_INTERVAL = 10
 MAX_HISTORY_RECORDS = 8640
 
-SCAN_DURATION = 12
+APP_VERSION = "0.6.0"
+SCAN_DURATION = 10
 
 ADD_COLUMN = "add_logger"
 
@@ -43,6 +44,7 @@ history = []
 
 selected_macs = []
 selection_vars = {}
+logger_vars = {}
 
 current_record_time = None
 
@@ -61,6 +63,8 @@ process_started_at = None
 process_finished_at = None
 process_metadata = {}
 completed_cycle = None
+registrar_metadata = {}
+cycle_id_var = None
 
 
 # ==========================================================
@@ -409,12 +413,68 @@ def sensor_header(mac):
     else:
         voltage_text = "Батарея: —"
 
-    return (
-        f"{device_id}\n"
-        f"{status}\n"
-        f"{rssi_text}\n"
-        f"{voltage_text}"
+    placement = "У продукті" if registrar_metadata.get(mac, {}).get("in_product") else "Не в продукті"
+
+    return f"{device_id}\n{rssi_text}\n{voltage_text}\n{placement}\n{status}"
+
+
+def allocate_cycle_id():
+
+    counter_path = Path(__file__).resolve().parent / ".lyostalker_cycle_counter.json"
+    counter = 0
+    try:
+        if counter_path.exists():
+            counter = int(json.loads(counter_path.read_text(encoding="utf-8")).get("counter", 0))
+    except (OSError, ValueError, json.JSONDecodeError, AttributeError):
+        counter = 0
+
+    # Restore a safe upper bound from saved cycles if the counter file is lost.
+    cycles_dir = Path(__file__).resolve().parent / "cycles"
+    if cycles_dir.exists():
+        for cycle_file in cycles_dir.glob("cycle_*.json"):
+            try:
+                saved = json.loads(cycle_file.read_text(encoding="utf-8"))
+                saved_id = saved.get("metadata", {}).get("cycle_id", "")
+                counter = max(counter, int(saved_id.rsplit("-", 1)[-1]))
+            except (OSError, ValueError, json.JSONDecodeError, AttributeError):
+                continue
+
+    counter += 1
+    temporary_path = counter_path.with_suffix(".tmp")
+    temporary_path.write_text(
+        json.dumps({"counter": counter}, indent=2),
+        encoding="utf-8"
     )
+    os.replace(temporary_path, counter_path)
+    return f"LYO-{datetime.now():%Y}-{counter:06d}"
+
+
+def prepare_new_cycle():
+
+    try:
+        cycle_id_var.set(allocate_cycle_id())
+    except OSError as error:
+        messagebox.showerror("ID циклу", f"Не вдалося створити ID циклу: {error}")
+        return
+    show_page(product_page)
+
+
+def continue_to_scan():
+
+    product = product_vars["product"].get().strip()
+    batch = product_vars["batch"].get().strip()
+    if not product or not batch:
+        messagebox.showwarning("Інформація про завантаження", "Заповніть препарат і серію.")
+        return
+
+    global process_metadata
+    process_metadata = {
+        "cycle_id": cycle_id_var.get(),
+        "product": product,
+        "batch": batch,
+        "notes": product_vars["notes"].get().strip(),
+    }
+    start_scan()
 
 
 # ==========================================================
@@ -431,22 +491,21 @@ def start_scan():
 
     scan_active = True
     scan_started = time.monotonic()
-
-    show_page(scan_page)
-
-    scan_progress.start(12)
-
-    scan_title.config(
-        text="Пошук BLE-регістраторів..."
-    )
-
-    scan_info.config(
-        text="Увімкніть регістратори та зачекайте"
-    )
-
-    scan_count.config(
-        text=f"Знайдено: {len(devices)}"
-    )
+    devices.clear()
+    show_page(selection_page)
+    selection_title.config(text="Пошук логерів")
+    for widget in selection_list_frame.winfo_children():
+        widget.destroy()
+    scan_banner.pack(fill="x", padx=30, pady=(8, 0), before=selection_container)
+    scan_progress.pack(pady=5)
+    scan_progress.start(10)
+    scan_count.config(text="Пошук логерів")
+    scan_info.config(text=f"Залишилося: {SCAN_DURATION} с")
+    scan_back_button.configure(state="disabled")
+    rescan_button.configure(state="disabled")
+    confirm_button.configure(state="disabled")
+    selection_count_label.config(text="Пошук логерів — таблиця поки неактивна")
+    build_selection_list(populate=False)
 
     scan_tick()
 
@@ -461,10 +520,6 @@ def scan_tick():
 
     process_queue()
 
-    scan_count.config(
-        text=f"Знайдено регістраторів: {len(devices)}"
-    )
-
     elapsed = time.monotonic() - scan_started
 
     remaining = max(
@@ -472,17 +527,21 @@ def scan_tick():
         SCAN_DURATION - elapsed
     )
 
-    scan_info.config(
-        text=f"Пошук триває... залишилось {remaining:.0f} с"
-    )
+    scan_info.config(text=f"Залишилося: {remaining:.0f} с")
+    scan_count.config(text="Пошук логерів")
 
     if elapsed >= SCAN_DURATION:
 
         scan_active = False
-
         scan_progress.stop()
-
-        show_selection_page()
+        scan_banner.pack_forget()
+        scan_info.config(text="Пошук завершено")
+        selection_title.config(text="Оберіть логери для моніторингу")
+        selection_count_label.config(text=f"Пошук завершено · знайдено логерів: {len(devices)}")
+        build_selection_list()
+        scan_back_button.configure(state="normal")
+        rescan_button.configure(state="normal")
+        confirm_button.configure(state="normal")
 
         return
 
@@ -503,7 +562,7 @@ def show_selection_page():
     build_selection_list()
 
 
-def build_selection_list():
+def build_selection_list(populate=True):
 
     # Удаляем старые элементы
 
@@ -519,49 +578,18 @@ def build_selection_list():
         pady=(0, 5)
     )
 
-    ttk.Label(
-        header,
-        text="Обрати",
-        width=8,
-        font=("Arial", 11, "bold")
-    ).pack(side="left")
-
-    ttk.Label(
-        header,
-        text="Регістратор",
-        width=24,
-        font=("Arial", 11, "bold")
-    ).pack(side="left")
-
-    ttk.Label(
-        header,
-        text="Температура",
-        width=18,
-        font=("Arial", 11, "bold")
-    ).pack(side="left")
-
-    ttk.Label(
-        header,
-        text="Сигнал",
-        width=16,
-        font=("Arial", 11, "bold")
-    ).pack(side="left")
-
-    ttk.Label(
-        header,
-        text="Батарея",
-        width=16,
-        font=("Arial", 11, "bold")
-    ).pack(side="left")
-
-    ttk.Label(
-        header,
-        text="Статус",
-        font=("Arial", 11, "bold")
-    ).pack(side="left")
+    for label, width in [
+        ("Обрати", 8), ("ID логера", 18), ("Сигнал", 10),
+        ("Батарея", 10), ("Розташування", 20), ("№ полиці", 12),
+        ("Нотатка", 28),
+    ]:
+        ttk.Label(header, text=label, width=width, font=("Arial", 10, "bold")).pack(side="left")
 
 
     # Сортировка по ID
+
+    if not populate:
+        return
 
     sorted_macs = sorted(
         devices.keys(),
@@ -605,26 +633,9 @@ def build_selection_list():
         ttk.Label(
             row,
             text=sensor_label(mac),
-            width=24,
+            width=18,
             font=("Arial", 11)
         ).pack(side="left")
-
-        # Температура
-
-        temperature = device["temperature"]
-
-        if temperature is None:
-            temperature_text = "—"
-        else:
-            temperature_text = f"{temperature:.1f} °C"
-
-        ttk.Label(
-            row,
-            text=temperature_text,
-            width=18
-        ).pack(side="left")
-
-        # RSSI
 
         rssi = device["rssi"]
 
@@ -636,10 +647,8 @@ def build_selection_list():
         ttk.Label(
             row,
             text=rssi_text,
-            width=16
+            width=10
         ).pack(side="left")
-
-        # Батарея
 
         voltage = device["voltage"]
 
@@ -651,32 +660,40 @@ def build_selection_list():
         ttk.Label(
             row,
             text=voltage_text,
-            width=16
+            width=10
         ).pack(side="left")
 
-        # Статус
-
-        ttk.Label(
+        if mac not in logger_vars:
+            logger_vars[mac] = {
+                "location": tk.StringVar(value="Не в продукті"),
+                "shelf": tk.StringVar(),
+                "note": tk.StringVar(),
+            }
+        vars_for_logger = logger_vars[mac]
+        ttk.Combobox(
             row,
-            text=get_sensor_status(mac)
-        ).pack(side="left")
+            textvariable=vars_for_logger["location"],
+            values=("В продукті", "Не в продукті"),
+            state="readonly",
+            width=18
+        ).pack(side="left", padx=2)
+        ttk.Entry(row, textvariable=vars_for_logger["shelf"], width=10).pack(side="left", padx=2)
+        ttk.Entry(row, textvariable=vars_for_logger["note"], width=24).pack(side="left", padx=2)
 
 
-    selection_count_label.config(
-        text=f"Виявлено регістраторів: {len(devices)}"
-    )
+    selection_count_label.config(text=f"Пошук завершено — знайдено логерів: {len(devices)}")
 
 
 def confirm_selection():
 
     global selected_macs
-    global current_record_time
+    global registrar_metadata
 
     selected_macs = []
 
     for mac, variable in selection_vars.items():
 
-        if variable.get():
+        if mac in devices and variable.get():
             selected_macs.append(mac)
 
     if not selected_macs:
@@ -688,7 +705,16 @@ def confirm_selection():
 
         return
 
-    show_page(product_page)
+    registrar_metadata = {}
+    for mac in selected_macs:
+        vars_for_logger = logger_vars.get(mac, {})
+        registrar_metadata[mac] = {
+            "in_product": vars_for_logger["location"].get() == "В продукті",
+            "shelf": vars_for_logger["shelf"].get().strip(),
+            "note": vars_for_logger["note"].get().strip(),
+        }
+
+    start_measurement()
 
 
 def start_measurement():
@@ -696,43 +722,20 @@ def start_measurement():
     global current_record_time
     global process_started_at
     global process_finished_at
-    global process_metadata
     global completed_cycle
-
-    product = product_vars["product"].get().strip()
-    batch = product_vars["batch"].get().strip()
-    quantity = product_vars["quantity"].get().strip()
-    unit = product_vars["unit"].get().strip()
-
-    if not product or not batch or not quantity:
-        messagebox.showwarning(
-            "Дані процесу",
-            "Заповніть препарат, серію та кількість."
-        )
-        return
-
-    try:
-        quantity_value = float(quantity.replace(",", "."))
-        if quantity_value <= 0:
-            raise ValueError
-    except ValueError:
-        messagebox.showwarning(
-            "Кількість",
-            "Вкажіть кількість більшу за нуль."
-        )
-        return
-
-    process_metadata = {
-        "product": product,
-        "batch": batch,
-        "quantity": quantity,
-        "unit": unit,
-    }
     process_started_at = datetime.now()
     process_finished_at = None
     completed_cycle = None
     history.clear()
     current_record_time = None
+
+    monitor_cycle_label.config(text=f"ID циклу: {process_metadata['cycle_id']}")
+    monitor_product_label.config(
+        text=f"Препарат: {process_metadata['product']} · Серія: {process_metadata['batch']}"
+    )
+    monitor_started_label.config(
+        text=f"Початок: {process_started_at:%d.%m.%Y %H:%M:%S}"
+    )
 
     show_page(monitor_page)
     refresh_history_table()
@@ -754,7 +757,13 @@ def stop_measurement():
         "started_at": process_started_at.isoformat(timespec="seconds"),
         "finished_at": process_finished_at.isoformat(timespec="seconds"),
         "registrars": [
-            {"mac": mac, "label": sensor_label(mac)}
+            {
+                "mac": mac,
+                "label": sensor_label(mac),
+                "rssi": devices.get(mac, {}).get("rssi"),
+                "voltage": devices.get(mac, {}).get("voltage"),
+                **registrar_metadata.get(mac, {}),
+            }
             for mac in selected_macs
         ],
         "records": [
@@ -769,7 +778,7 @@ def stop_measurement():
     try:
         cycles_dir = Path(__file__).resolve().parent / "cycles"
         cycles_dir.mkdir(exist_ok=True)
-        filename = f"cycle_{process_finished_at:%Y%m%d_%H%M%S}.json"
+        filename = f"cycle_{process_metadata['cycle_id']}.json"
         (cycles_dir / filename).write_text(
             json.dumps(completed_cycle, ensure_ascii=False, indent=2),
             encoding="utf-8"
@@ -796,9 +805,10 @@ def cycle_summary_values():
     )
     metadata = completed_cycle["metadata"]
     values = [
+        ("ID циклу", metadata["cycle_id"]),
         ("Препарат", metadata["product"]),
         ("Серія", metadata["batch"]),
-        ("Кількість", f"{metadata['quantity']} {metadata['unit']}".strip()),
+        ("Примітки", metadata.get("notes") or "—"),
         ("Дата початку", started.strftime("%d.%m.%Y")),
         ("Час початку", started.strftime("%H:%M:%S")),
         ("Дата завершення", finished.strftime("%d.%m.%Y")),
@@ -843,6 +853,7 @@ def show_completed_cycle():
 def export_cycle():
 
     if not completed_cycle:
+        messagebox.showinfo("Експорт", "Спочатку зупиніть вимірювання.")
         return
     path = filedialog.asksaveasfilename(
         title="Експорт даних датчиків",
@@ -866,6 +877,7 @@ def export_cycle():
 def generate_report():
 
     if not completed_cycle:
+        messagebox.showinfo("Звіт", "Спочатку зупиніть вимірювання.")
         return
     rows = "".join(
         f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
@@ -1129,7 +1141,7 @@ def refresh_history_table():
 
     # Вывод истории
 
-    for record in history:
+    for row_index, record in enumerate(history):
 
         values = [
             record["time"].strftime("%d.%m.%Y"),
@@ -1152,7 +1164,8 @@ def refresh_history_table():
         tree_history.insert(
             "",
             "end",
-            values=values
+            values=values,
+            tags=("row_odd" if row_index % 2 else "row_even",)
         )
 
     # Прокрутка к последней записи
@@ -1428,7 +1441,6 @@ style.configure(
 # ==========================================================
 
 welcome_page = ttk.Frame(root)
-scan_page = ttk.Frame(root)
 selection_page = ttk.Frame(root)
 product_page = ttk.Frame(root)
 monitor_page = ttk.Frame(root)
@@ -1436,7 +1448,6 @@ completed_page = ttk.Frame(root)
 
 pages = [
     welcome_page,
-    scan_page,
     selection_page,
     product_page,
     monitor_page,
@@ -1491,9 +1502,9 @@ welcome_subtitle.pack(
 
 discover_button = ttk.Button(
     welcome_center,
-    text="ВИЯВИТИ РЕГІСТРАТОРИ",
+    text="РОЗПОЧАТИ МОНІТОРИНГ",
     style="Large.TButton",
-    command=start_scan
+    command=prepare_new_cycle
 )
 
 discover_button.pack(
@@ -1503,56 +1514,42 @@ discover_button.pack(
 
 
 # ==========================================================
-# ЭКРАН ПОИСКА
+# ПЛАШКА ПОИСКА НАД ТАБЛИЦЕЙ ЛОГЕРІВ
 # ==========================================================
 
-scan_center = ttk.Frame(scan_page)
-
-scan_center.place(
-    relx=0.5,
-    rely=0.5,
-    anchor="center"
-)
+scan_banner = ttk.Frame(selection_page)
 
 scan_title = ttk.Label(
-    scan_center,
-    text="Пошук BLE-регістраторів...",
-    font=("Arial", 22, "bold")
+    scan_banner,
+    text="Пошук логерів",
+    font=("Arial", 15, "bold")
 )
 
-scan_title.pack(
-    pady=(0, 15)
-)
+scan_title.pack(pady=(8, 2))
 
 scan_progress = ttk.Progressbar(
-    scan_center,
+    scan_banner,
     mode="indeterminate",
     length=450
 )
 
-scan_progress.pack(
-    pady=10
-)
+scan_progress.pack(pady=2)
 
 scan_info = ttk.Label(
-    scan_center,
-    text="",
-    font=("Arial", 14)
+    scan_banner,
+    text=f"Залишилося: {SCAN_DURATION} с",
+    font=("Arial", 12)
 )
 
-scan_info.pack(
-    pady=10
-)
+scan_info.pack(pady=(2, 8))
 
 scan_count = ttk.Label(
-    scan_center,
-    text="Знайдено: 0",
-    font=("Arial", 16, "bold")
+    scan_banner,
+    text="Пошук логерів",
+    font=("Arial", 14, "bold")
 )
 
-scan_count.pack(
-    pady=10
-)
+scan_count.pack(pady=2)
 
 
 # ==========================================================
@@ -1659,6 +1656,13 @@ selection_buttons.pack(
     pady=(5, 20)
 )
 
+scan_back_button = ttk.Button(
+    selection_buttons,
+    text="Назад",
+    command=lambda: show_page(product_page)
+)
+scan_back_button.pack(side="left")
+
 rescan_button = ttk.Button(
     selection_buttons,
     text="Повторити пошук",
@@ -1681,7 +1685,6 @@ confirm_button.pack(
     side="right"
 )
 
-
 # ==========================================================
 # ДАНІ ПРО ПРЕПАРАТ І ЦИКЛ
 # ==========================================================
@@ -1691,15 +1694,23 @@ product_center.place(relx=0.5, rely=0.5, anchor="center")
 
 ttk.Label(
     product_center,
-    text="ДАНІ ПРО ПРЕПАРАТ / СЕРІЮ",
+    text="ІНФОРМАЦІЯ ПРО ЗАВАНТАЖЕННЯ",
     font=("Arial", 21, "bold")
 ).grid(row=0, column=0, columnspan=2, pady=(0, 22))
+
+cycle_id_var = tk.StringVar(value="")
+ttk.Label(product_center, text="ID Циклу", font=("Arial", 12)).grid(
+    row=1, column=0, sticky="w", padx=(0, 18), pady=8
+)
+ttk.Entry(
+    product_center, textvariable=cycle_id_var, state="readonly", width=34
+).grid(row=1, column=1, sticky="ew", pady=8)
 
 for row_index, (key, label, default) in enumerate([
     ("product", "Препарат", ""),
     ("batch", "Серія", ""),
-    ("quantity", "Кількість", ""),
-]):
+    ("notes", "Примітки", ""),
+], start=1):
     ttk.Label(product_center, text=label, font=("Arial", 12)).grid(
         row=row_index + 1, column=0, sticky="w", padx=(0, 18), pady=8
     )
@@ -1709,27 +1720,16 @@ for row_index, (key, label, default) in enumerate([
         row=row_index + 1, column=1, sticky="ew", pady=8
     )
 
-ttk.Label(product_center, text="Одиниця виміру", font=("Arial", 12)).grid(
-    row=4, column=0, sticky="w", padx=(0, 18), pady=8
-)
-product_vars["unit"] = tk.StringVar(value="флаконів")
-ttk.Combobox(
-    product_center,
-    textvariable=product_vars["unit"],
-    values=("флаконів", "мл", "л", "г", "кг", "одиниць"),
-    width=31
-).grid(row=4, column=1, sticky="ew", pady=8)
-
 product_buttons = ttk.Frame(product_center)
 product_buttons.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(20, 0))
 ttk.Button(
-    product_buttons, text="Назад до вибору", command=lambda: show_page(selection_page)
+    product_buttons, text="Повернутися", command=lambda: show_page(welcome_page)
 ).pack(side="left")
 ttk.Button(
     product_buttons,
-    text="Почати вимірювання",
+    text="Далі",
     style="Action.TButton",
-    command=start_measurement
+    command=continue_to_scan
 ).pack(side="right")
 
 
@@ -1758,7 +1758,7 @@ ttk.Button(
 ).pack(side="left", padx=6)
 ttk.Button(
     completed_buttons, text="Нове вимірювання", style="Action.TButton",
-    command=start_scan
+    command=prepare_new_cycle
 ).pack(side="left", padx=6)
 
 
@@ -1775,46 +1775,39 @@ top_frame.pack(
 )
 
 
-brand_label = ttk.Label(
-    top_frame,
-    text="ТОВ БІОЛІК ФАРМА",
-    font=("Arial", 15, "bold"),
-    foreground="#1765B3"
+logo_path = Path(__file__).resolve().parent / "img" / "BLF_Logo.png"
+try:
+    company_logo = tk.PhotoImage(file=str(logo_path))
+    shrink_factor = max(1, (company_logo.width() + 159) // 160)
+    if shrink_factor > 1:
+        company_logo = company_logo.subsample(shrink_factor, shrink_factor)
+    logo_label = ttk.Label(top_frame, image=company_logo)
+    logo_label.image = company_logo
+except tk.TclError:
+    logo_label = ttk.Label(
+        top_frame, text="БІОЛІК ФАРМА", font=("Arial", 15, "bold"), foreground="#1765B3"
+    )
+logo_label.pack(side="left", padx=(0, 25))
+
+cycle_header_frame = ttk.Frame(top_frame)
+cycle_header_frame.pack(side="left", fill="x", expand=True)
+monitor_cycle_label = ttk.Label(
+    cycle_header_frame, text="ID циклу: —", font=("Arial", 12, "bold")
 )
-
-brand_label.pack(
-    side="left",
-    padx=(0, 25)
+monitor_cycle_label.pack(anchor="center")
+monitor_product_label = ttk.Label(
+    cycle_header_frame, text="Препарат: — · Серія: —", font=("Arial", 12)
 )
-
-
-title_frame = ttk.Frame(top_frame)
-
-title_frame.pack(
-    side="left",
-    fill="x",
-    expand=True
+monitor_product_label.pack(anchor="center")
+monitor_started_label = ttk.Label(
+    cycle_header_frame, text="Початок: —", font=("Arial", 11)
 )
+monitor_started_label.pack(anchor="center")
 
-title_label = ttk.Label(
-    title_frame,
-    text="LyoStalker",
-    font=("Arial", 20, "bold")
+version_label = ttk.Label(
+    top_frame, text=f"LyoStalker v{APP_VERSION}", font=("Arial", 12, "bold")
 )
-
-title_label.pack(
-    anchor="w"
-)
-
-subtitle_label = ttk.Label(
-    title_frame,
-    text="Моніторинг температури під час ліофілізації",
-    font=("Arial", 12)
-)
-
-subtitle_label.pack(
-    anchor="w"
-)
+version_label.pack(side="right", padx=(20, 0))
 
 
 # ==========================================================
@@ -1835,6 +1828,8 @@ tree_history = ttk.Treeview(
     columns=("date", "time"),
     show="headings"
 )
+tree_history.tag_configure("row_even", background="#FFFFFF")
+tree_history.tag_configure("row_odd", background="#F5F6F7")
 
 tree_history.heading(
     "date",
@@ -1958,12 +1953,7 @@ report_button = ttk.Button(
     style="Action.TButton",
     command=generate_report
 )
-
-report_button.pack(
-    side="left",
-    padx=8
-)
-
+report_button.pack(side="left", padx=8)
 
 export_button = ttk.Button(
     buttons_frame,
@@ -1971,11 +1961,7 @@ export_button = ttk.Button(
     style="Action.TButton",
     command=export_cycle
 )
-
-export_button.pack(
-    side="left",
-    padx=8
-)
+export_button.pack(side="left", padx=8)
 
 
 settings_button = ttk.Button(
