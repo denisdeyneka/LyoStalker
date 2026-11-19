@@ -5,6 +5,12 @@ import threading
 import queue
 import json
 import time
+import csv
+import html
+import os
+import webbrowser
+from pathlib import Path
+from tkinter import filedialog
 from datetime import datetime
 
 
@@ -49,6 +55,12 @@ serial_thread_started = False
 scan_active = False
 scan_started = 0
 scan_timer = None
+
+product_vars = {}
+process_started_at = None
+process_finished_at = None
+process_metadata = {}
+completed_cycle = None
 
 
 # ==========================================================
@@ -676,19 +688,243 @@ def confirm_selection():
 
         return
 
-    # Сброс истории при первом переходе
-    # в мониторинг после выбора
+    show_page(product_page)
 
+
+def start_measurement():
+
+    global current_record_time
+    global process_started_at
+    global process_finished_at
+    global process_metadata
+    global completed_cycle
+
+    product = product_vars["product"].get().strip()
+    batch = product_vars["batch"].get().strip()
+    quantity = product_vars["quantity"].get().strip()
+    unit = product_vars["unit"].get().strip()
+
+    if not product or not batch or not quantity:
+        messagebox.showwarning(
+            "Дані процесу",
+            "Заповніть препарат, серію та кількість."
+        )
+        return
+
+    try:
+        quantity_value = float(quantity.replace(",", "."))
+        if quantity_value <= 0:
+            raise ValueError
+    except ValueError:
+        messagebox.showwarning(
+            "Кількість",
+            "Вкажіть кількість більшу за нуль."
+        )
+        return
+
+    process_metadata = {
+        "product": product,
+        "batch": batch,
+        "quantity": quantity,
+        "unit": unit,
+    }
+    process_started_at = datetime.now()
+    process_finished_at = None
+    completed_cycle = None
     history.clear()
-
     current_record_time = None
 
     show_page(monitor_page)
-
     refresh_history_table()
     refresh_live_table()
-
     update_interface()
+
+
+def stop_measurement():
+
+    global process_finished_at
+    global completed_cycle
+
+    if process_started_at is None:
+        return
+
+    process_finished_at = datetime.now()
+    completed_cycle = {
+        "metadata": process_metadata.copy(),
+        "started_at": process_started_at.isoformat(timespec="seconds"),
+        "finished_at": process_finished_at.isoformat(timespec="seconds"),
+        "registrars": [
+            {"mac": mac, "label": sensor_label(mac)}
+            for mac in selected_macs
+        ],
+        "records": [
+            {
+                "time": record["time"].isoformat(timespec="seconds"),
+                "values": record["values"].copy(),
+            }
+            for record in history
+        ],
+    }
+
+    try:
+        cycles_dir = Path(__file__).resolve().parent / "cycles"
+        cycles_dir.mkdir(exist_ok=True)
+        filename = f"cycle_{process_finished_at:%Y%m%d_%H%M%S}.json"
+        (cycles_dir / filename).write_text(
+            json.dumps(completed_cycle, ensure_ascii=False, indent=2),
+            encoding="utf-8"
+        )
+    except OSError as error:
+        messagebox.showwarning(
+            "Збереження циклу",
+            f"Не вдалося зберегти цикл автоматично: {error}"
+        )
+
+    show_completed_cycle()
+
+
+def cycle_summary_values():
+
+    started = datetime.fromisoformat(completed_cycle["started_at"])
+    finished = datetime.fromisoformat(completed_cycle["finished_at"])
+    duration = finished - started
+    total_seconds = int(duration.total_seconds())
+    duration_text = (
+        f"{total_seconds // 3600:02d}:"
+        f"{(total_seconds % 3600) // 60:02d}:"
+        f"{total_seconds % 60:02d}"
+    )
+    metadata = completed_cycle["metadata"]
+    values = [
+        ("Препарат", metadata["product"]),
+        ("Серія", metadata["batch"]),
+        ("Кількість", f"{metadata['quantity']} {metadata['unit']}".strip()),
+        ("Дата початку", started.strftime("%d.%m.%Y")),
+        ("Час початку", started.strftime("%H:%M:%S")),
+        ("Дата завершення", finished.strftime("%d.%m.%Y")),
+        ("Час завершення", finished.strftime("%H:%M:%S")),
+        ("Тривалість процесу", duration_text),
+        ("Кількість регістраторів", str(len(completed_cycle["registrars"]))),
+        ("Кількість записів", str(len(completed_cycle["records"]))),
+    ]
+    temperatures = [
+        value
+        for record in completed_cycle["records"]
+        for value in record["values"].values()
+    ]
+    if temperatures:
+        values.extend([
+            ("Мінімальна температура", f"{min(temperatures):.1f} °C"),
+            ("Максимальна температура", f"{max(temperatures):.1f} °C"),
+            ("Середня температура", f"{sum(temperatures) / len(temperatures):.1f} °C"),
+        ])
+    return values
+
+
+def show_completed_cycle():
+
+    show_page(completed_page)
+    for child in summary_content.winfo_children():
+        child.destroy()
+
+    ttk.Label(
+        summary_content,
+        text="ІНФОРМАЦІЯ ПРО ПРОЦЕС",
+        font=("Arial", 21, "bold")
+    ).pack(pady=(0, 16))
+
+    for label, value in cycle_summary_values():
+        row = ttk.Frame(summary_content)
+        row.pack(fill="x", pady=3)
+        ttk.Label(row, text=label, width=30, font=("Arial", 11, "bold")).pack(side="left")
+        ttk.Label(row, text=value, font=("Arial", 12)).pack(side="left", padx=12)
+
+
+def export_cycle():
+
+    if not completed_cycle:
+        return
+    path = filedialog.asksaveasfilename(
+        title="Експорт даних датчиків",
+        defaultextension=".csv",
+        filetypes=[("CSV", "*.csv")],
+        initialfile="lyostalker_data.csv"
+    )
+    if not path:
+        return
+    with open(path, "w", newline="", encoding="utf-8-sig") as output:
+        writer = csv.writer(output, delimiter=";")
+        writer.writerow(["Дата", "Час"] + [r["label"] for r in completed_cycle["registrars"]])
+        for record in completed_cycle["records"]:
+            timestamp = datetime.fromisoformat(record["time"])
+            writer.writerow([
+                timestamp.strftime("%d.%m.%Y"), timestamp.strftime("%H:%M:%S")
+            ] + [record["values"].get(r["mac"], "") for r in completed_cycle["registrars"]])
+    messagebox.showinfo("Експорт", f"Дані збережено у файл:\n{path}")
+
+
+def generate_report():
+
+    if not completed_cycle:
+        return
+    rows = "".join(
+        f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
+        for label, value in cycle_summary_values()
+    )
+    report = (
+        "<!doctype html><meta charset='utf-8'><title>LyoStalker — звіт</title>"
+        "<style>body{font:16px Arial;max-width:760px;margin:40px auto;color:#222}"
+        "h1{color:#1765b3}table{border-collapse:collapse;width:100%}"
+        "th,td{padding:10px;border-bottom:1px solid #ddd;text-align:left}</style>"
+        "<h1>Звіт про процес ліофілізації</h1><table>" + rows + "</table>"
+    )
+    report_path = Path(__file__).resolve().parent / "cycles" / "latest_report.html"
+    report_path.parent.mkdir(exist_ok=True)
+    report_path.write_text(report, encoding="utf-8")
+    webbrowser.open(report_path.as_uri())
+
+
+def show_graphs():
+
+    if not completed_cycle or not completed_cycle["records"]:
+        messagebox.showinfo("Графіки", "У цьому циклі немає записів для побудови графіка.")
+        return
+    window = tk.Toplevel(root)
+    window.title("Графік температур")
+    window.geometry("1000x600")
+    canvas = tk.Canvas(window, background="white")
+    canvas.pack(fill="both", expand=True)
+
+    def draw(_event=None):
+        canvas.delete("all")
+        width, height = canvas.winfo_width(), canvas.winfo_height()
+        left, top, right, bottom = 70, 45, width - 30, height - 75
+        canvas.create_line(left, top, left, bottom, fill="#555")
+        canvas.create_line(left, bottom, right, bottom, fill="#555")
+        values = [v for record in completed_cycle["records"] for v in record["values"].values()]
+        if not values:
+            return
+        low, high = min(values), max(values)
+        if high == low:
+            high += 1
+        canvas.create_text(12, top, text=f"{high:.1f}°C", anchor="w")
+        canvas.create_text(12, bottom, text=f"{low:.1f}°C", anchor="w")
+        colors = ["#1765b3", "#d1495b", "#2a9d8f", "#e9a820", "#7b2cbf", "#577590"]
+        records = completed_cycle["records"]
+        for index, registrar in enumerate(completed_cycle["registrars"]):
+            points = []
+            for x_index, record in enumerate(records):
+                value = record["values"].get(registrar["mac"])
+                if value is not None:
+                    x = left + (right - left) * x_index / max(1, len(records) - 1)
+                    y = bottom - (bottom - top) * (value - low) / (high - low)
+                    points.extend((x, y))
+            color = colors[index % len(colors)]
+            if len(points) >= 4:
+                canvas.create_line(*points, fill=color, width=2)
+            canvas.create_text(left + 130 * index, 18, text=registrar["label"], fill=color, anchor="w")
+
+    canvas.bind("<Configure>", draw)
 
 
 # ==========================================================
@@ -813,7 +1049,7 @@ def check_record_interval():
 
 def get_columns():
 
-    return ["time"] + selected_macs + [ADD_COLUMN]
+    return ["date", "time"] + selected_macs + [ADD_COLUMN]
 
 
 # ==========================================================
@@ -828,6 +1064,19 @@ def refresh_history_table():
     columns = get_columns()
 
     tree_history["columns"] = columns
+
+    tree_history.heading(
+        "date",
+        text="Дата"
+    )
+
+    tree_history.column(
+        "date",
+        width=100,
+        minwidth=100,
+        stretch=False,
+        anchor="center"
+    )
 
     tree_history.heading(
         "time",
@@ -883,6 +1132,7 @@ def refresh_history_table():
     for record in history:
 
         values = [
+            record["time"].strftime("%d.%m.%Y"),
             record["time"].strftime("%H:%M:%S")
         ]
 
@@ -927,6 +1177,14 @@ def refresh_live_table():
     tree_live["columns"] = columns
 
     tree_live.column(
+        "date",
+        width=100,
+        minwidth=100,
+        stretch=False,
+        anchor="center"
+    )
+
+    tree_live.column(
         "time",
         width=100,
         minwidth=100,
@@ -958,6 +1216,7 @@ def refresh_live_table():
         tree_live.delete(item)
 
     values = [
+        datetime.now().strftime("%d.%m.%Y"),
         datetime.now().strftime("%H:%M:%S")
     ]
 
@@ -1171,13 +1430,17 @@ style.configure(
 welcome_page = ttk.Frame(root)
 scan_page = ttk.Frame(root)
 selection_page = ttk.Frame(root)
+product_page = ttk.Frame(root)
 monitor_page = ttk.Frame(root)
+completed_page = ttk.Frame(root)
 
 pages = [
     welcome_page,
     scan_page,
     selection_page,
-    monitor_page
+    product_page,
+    monitor_page,
+    completed_page
 ]
 
 
@@ -1420,6 +1683,86 @@ confirm_button.pack(
 
 
 # ==========================================================
+# ДАНІ ПРО ПРЕПАРАТ І ЦИКЛ
+# ==========================================================
+
+product_center = ttk.Frame(product_page)
+product_center.place(relx=0.5, rely=0.5, anchor="center")
+
+ttk.Label(
+    product_center,
+    text="ДАНІ ПРО ПРЕПАРАТ / СЕРІЮ",
+    font=("Arial", 21, "bold")
+).grid(row=0, column=0, columnspan=2, pady=(0, 22))
+
+for row_index, (key, label, default) in enumerate([
+    ("product", "Препарат", ""),
+    ("batch", "Серія", ""),
+    ("quantity", "Кількість", ""),
+]):
+    ttk.Label(product_center, text=label, font=("Arial", 12)).grid(
+        row=row_index + 1, column=0, sticky="w", padx=(0, 18), pady=8
+    )
+    variable = tk.StringVar(value=default)
+    product_vars[key] = variable
+    ttk.Entry(product_center, textvariable=variable, width=34).grid(
+        row=row_index + 1, column=1, sticky="ew", pady=8
+    )
+
+ttk.Label(product_center, text="Одиниця виміру", font=("Arial", 12)).grid(
+    row=4, column=0, sticky="w", padx=(0, 18), pady=8
+)
+product_vars["unit"] = tk.StringVar(value="флаконів")
+ttk.Combobox(
+    product_center,
+    textvariable=product_vars["unit"],
+    values=("флаконів", "мл", "л", "г", "кг", "одиниць"),
+    width=31
+).grid(row=4, column=1, sticky="ew", pady=8)
+
+product_buttons = ttk.Frame(product_center)
+product_buttons.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(20, 0))
+ttk.Button(
+    product_buttons, text="Назад до вибору", command=lambda: show_page(selection_page)
+).pack(side="left")
+ttk.Button(
+    product_buttons,
+    text="Почати вимірювання",
+    style="Action.TButton",
+    command=start_measurement
+).pack(side="right")
+
+
+# ==========================================================
+# ЗАВЕРШЕНИЙ ЦИКЛ
+# ==========================================================
+
+summary_center = ttk.Frame(completed_page)
+summary_center.place(relx=0.5, rely=0.46, anchor="center")
+summary_content = ttk.Frame(summary_center)
+summary_content.pack()
+
+completed_buttons = ttk.Frame(completed_page)
+completed_buttons.place(relx=0.5, rely=0.88, anchor="center")
+ttk.Button(
+    completed_buttons, text="Сформувати звіт", style="Action.TButton",
+    command=generate_report
+).pack(side="left", padx=6)
+ttk.Button(
+    completed_buttons, text="Експорт даних датчиків", style="Action.TButton",
+    command=export_cycle
+).pack(side="left", padx=6)
+ttk.Button(
+    completed_buttons, text="Графіки", style="Action.TButton",
+    command=show_graphs
+).pack(side="left", padx=6)
+ttk.Button(
+    completed_buttons, text="Нове вимірювання", style="Action.TButton",
+    command=start_scan
+).pack(side="left", padx=6)
+
+
+# ==========================================================
 # ЭКРАН МОНИТОРИНГА
 # ==========================================================
 
@@ -1489,13 +1832,24 @@ history_frame.pack(
 
 tree_history = ttk.Treeview(
     history_frame,
-    columns=("time",),
+    columns=("date", "time"),
     show="headings"
+)
+
+tree_history.heading(
+    "date",
+    text="Дата"
 )
 
 tree_history.heading(
     "time",
     text="Час"
+)
+
+tree_history.column(
+    "date",
+    width=100,
+    anchor="center"
 )
 
 tree_history.column(
@@ -1527,7 +1881,7 @@ live_frame.pack(
 
 tree_live = ttk.Treeview(
     live_frame,
-    columns=("time",),
+    columns=("date", "time"),
     show="",
     height=1,
     style="Live.Treeview"
@@ -1589,9 +1943,7 @@ stop_button = ttk.Button(
     buttons_frame,
     text="Зупинити вимірювання",
     style="Action.TButton",
-    command=lambda: placeholder_action(
-        "Зупинити вимірювання"
-    )
+    command=stop_measurement
 )
 
 stop_button.pack(
@@ -1604,9 +1956,7 @@ report_button = ttk.Button(
     buttons_frame,
     text="Сформувати звіт",
     style="Action.TButton",
-    command=lambda: placeholder_action(
-        "Сформувати звіт"
-    )
+    command=generate_report
 )
 
 report_button.pack(
@@ -1619,9 +1969,7 @@ export_button = ttk.Button(
     buttons_frame,
     text="Експорт даних",
     style="Action.TButton",
-    command=lambda: placeholder_action(
-        "Експорт даних"
-    )
+    command=export_cycle
 )
 
 export_button.pack(
