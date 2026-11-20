@@ -14,12 +14,12 @@ class WelcomeScreen(ttk.Frame):
             center,
             text="ТОВ БІОЛІК ФАРМА",
             font=("Arial", 20, "bold"),
-            foreground="#1765B3",
+            foreground="#0C3965",
         ).pack(pady=(0, 15))
         ttk.Label(center, text="LyoStalker", font=("Arial", 32, "bold")).pack(pady=5)
         ttk.Label(
             center,
-            text="Система моніторингу температури\nпід час ліофілізації",
+            text="Система моніторинг параметрів\nпід час ліофілізації",
             font=("Arial", 16),
             justify="center",
         ).pack(pady=(5, 35))

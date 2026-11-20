@@ -192,7 +192,7 @@ class LyoStalkerApp:
             return
         self.finished_at = datetime.now()
         self.measurement_active = False
-        self.completed_cycle = {
+        cycle = {
             "metadata": self.metadata.to_dict(),
             "started_at": self.started_at.isoformat(timespec="seconds"),
             "finished_at": self.finished_at.isoformat(timespec="seconds"),
@@ -211,8 +211,9 @@ class LyoStalkerApp:
                 for record in self.history
             ],
         }
+        self.completed_cycle = cycle
         try:
-            self.storage.save_cycle(self.completed_cycle)
+            self.storage.save_cycle(cycle)
         except OSError as error:
             messagebox.showwarning("Збереження циклу", f"Не вдалося зберегти цикл автоматично: {error}")
         self.completed_screen.show_summary(self.cycle_summary_values())
@@ -274,6 +275,9 @@ class LyoStalkerApp:
         self.storage.open_html_report(self.completed_cycle, self.cycle_summary_values())
 
     def show_graph(self) -> None:
+        if self.completed_cycle is None:
+            messagebox.showinfo("Графіки", "Спочатку зупиніть вимірювання.")
+            return
         show_temperature_graph(self.root, self.completed_cycle)
 
     def show_settings_placeholder(self) -> None:
@@ -362,11 +366,14 @@ class LyoStalkerApp:
         )
 
     def _create_snapshot(self, record_time: datetime) -> None:
-        values = {
-            mac: self.devices[mac].temperature
-            for mac in self.selected_macs
-            if mac in self.devices and self.devices[mac].temperature is not None
-        }
+        values: dict[str, float] = {}
+        for mac in self.selected_macs:
+            device = self.devices.get(mac)
+            if device is None:
+                continue
+            temperature = device.temperature
+            if temperature is not None:
+                values[mac] = temperature
         self.history.append(HistoryRecord(record_time, values))
         while len(self.history) > MAX_HISTORY_RECORDS:
             self.history.pop(0)

@@ -1,0 +1,53 @@
+{
+  "metadata": {
+    "cycle_id": "LYO-2026-000013",
+    "product": "45ук",
+    "batch": "ууц",
+    "notes": "уу"
+  },
+  "started_at": "2026-11-20T14:40:02",
+  "finished_at": "2026-11-20T14:40:27",
+  "registrars": [
+    {
+      "mac": "c6:32:1d:6b:c7:86",
+      "label": "TZ0125050188",
+      "rssi": -66,
+      "voltage": 3.64,
+      "in_product": false,
+      "shelf": "",
+      "note": ""
+    },
+    {
+      "mac": "cb:74:ab:35:93:7e",
+      "label": "TZ0126010168",
+      "rssi": -80,
+      "voltage": 3.61,
+      "in_product": false,
+      "shelf": "",
+      "note": ""
+    }
+  ],
+  "records": [
+    {
+      "time": "2026-11-20T14:40:00",
+      "values": {
+        "c6:32:1d:6b:c7:86": 22.7,
+        "cb:74:ab:35:93:7e": 23.2
+      }
+    },
+    {
+      "time": "2026-11-20T14:40:10",
+      "values": {
+        "c6:32:1d:6b:c7:86": 22.7,
+        "cb:74:ab:35:93:7e": 23.2
+      }
+    },
+    {
+      "time": "2026-11-20T14:40:20",
+      "values": {
+        "c6:32:1d:6b:c7:86": 22.7,
+        "cb:74:ab:35:93:7e": 23.2
+      }
+    }
+  ]
+}
