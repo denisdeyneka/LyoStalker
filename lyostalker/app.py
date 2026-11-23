@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from lyostalker.auth import AuthenticatedUser, authenticate as authenticate_credentials
 from lyostalker.config import (
     BAUD_RATE,
     COM_PORT,
@@ -21,17 +22,20 @@ from lyostalker.models import CycleMetadata, HistoryRecord, LoggerDevice
 from lyostalker.screens.completed_cycle import CompletedCycleScreen, show_temperature_graph
 from lyostalker.screens.load_info import LoadInfoScreen
 from lyostalker.screens.logger_selection import LoggerSelectionScreen
+from lyostalker.screens.main_menu import MainMenuScreen
 from lyostalker.screens.monitor import ADD_COLUMN, MonitorScreen
 from lyostalker.screens.welcome import WelcomeScreen
 from lyostalker.services.ble_protocol import decode_packet
 from lyostalker.services.cycle_storage import CycleStorage
 from lyostalker.services.serial_reader import SerialReader
+from lyostalker.ui_theme import apply as apply_ui_theme
 
 
 class LyoStalkerApp:
     def __init__(self, root: tk.Tk, project_dir: Path) -> None:
         self.root = root
         self.project_dir = project_dir
+        apply_ui_theme()
         self.storage = CycleStorage(project_dir)
         self.serial_reader = SerialReader(COM_PORT, BAUD_RATE)
 
@@ -51,10 +55,23 @@ class LyoStalkerApp:
         self.scan_after: str | None = None
         self.update_after: str | None = None
         self.running = True
+        self.authenticated_user: AuthenticatedUser | None = None
+        self.recovery_cycle_available = False
 
         self._configure_root()
-        self.welcome_screen = WelcomeScreen(root, self.prepare_new_cycle)
-        self.load_info_screen = LoadInfoScreen(root, self.show_welcome, self.continue_to_scan)
+        self.welcome_screen = WelcomeScreen(root, self.login)
+        self.main_menu_screen = MainMenuScreen(
+            root,
+            on_monitoring=self.prepare_new_cycle,
+            on_vacuum_test=self.open_vacuum_test,
+            on_cycle_archive=self.open_cycle_archive,
+            on_settings=self.open_settings,
+            on_audit_trail=self.open_audit_trail,
+            on_account_management=self.open_account_management,
+            on_continue_monitoring=self.continue_monitoring,
+            on_logout=self.logout,
+        )
+        self.load_info_screen = LoadInfoScreen(root, self.show_main_menu, self.continue_to_scan)
         self.logger_screen = LoggerSelectionScreen(
             root, self.show_load_info, self.start_scan, self.confirm_selection
         )
@@ -77,6 +94,7 @@ class LyoStalkerApp:
 
         self.screens = [
             self.welcome_screen,
+            self.main_menu_screen,
             self.load_info_screen,
             self.logger_screen,
             self.monitor_screen,
@@ -112,11 +130,57 @@ class LyoStalkerApp:
         style.configure("Action.TButton", font=("Arial", 12), padding=(14, 10))
         style.configure("Large.TButton", font=("Arial", 18, "bold"), padding=(30, 22))
 
-    def show_screen(self, screen: ttk.Frame) -> None:
+    def show_screen(self, screen: tk.Misc) -> None:
         screen.tkraise()
 
     def show_welcome(self) -> None:
         self.show_screen(self.welcome_screen)
+
+    def show_main_menu(self) -> None:
+        self.main_menu_screen.set_recovery_available(self.recovery_cycle_available)
+        self.show_screen(self.main_menu_screen)
+
+    def logout(self) -> None:
+        self.authenticated_user = None
+        self.welcome_screen.clear_password()
+        self.show_welcome()
+
+    def login(self) -> None:
+        display_name, password = self.welcome_screen.get_credentials()
+        user = authenticate_credentials(display_name, password)
+        self.welcome_screen.clear_password()
+        if user is None:
+            messagebox.showerror("Авторизація", "Невірне ім’я або пароль.")
+            return
+        self.authenticated_user = user
+        if user.role == "ADMIN":
+            self.show_main_menu()
+        else:
+            self.prepare_new_cycle()
+
+    def _show_unavailable_section(self, section_name: str) -> None:
+        messagebox.showinfo(
+            section_name,
+            "Цей розділ ще не реалізований і буде доданий у наступних версіях програми.",
+        )
+
+    def open_vacuum_test(self) -> None:
+        self._show_unavailable_section("Вакуум-тест — в розробці")
+
+    def open_cycle_archive(self) -> None:
+        self._show_unavailable_section("Архів циклів")
+
+    def open_settings(self) -> None:
+        self._show_unavailable_section("Налаштування")
+
+    def open_audit_trail(self) -> None:
+        self._show_unavailable_section("Аудиторський слід")
+
+    def open_account_management(self) -> None:
+        self._show_unavailable_section("Управління обліковими записами")
+
+    def continue_monitoring(self) -> None:
+        self._show_unavailable_section("Відновлення незавершеного циклу")
 
     def show_load_info(self) -> None:
         self.show_screen(self.load_info_screen)
@@ -424,6 +488,18 @@ class LyoStalkerApp:
         return mac[-8:].upper()
 
     def close(self) -> None:
+        if self.measurement_active:
+            title = "Виконується моніторинг"
+            prompt = (
+                "Зараз триває збір вимірювань. Якщо закрити програму, він буде перерваний, "
+                "а незавершений цикл може не зберегтися. Все одно закрити LyoStalker?"
+            )
+        else:
+            title = "Завершення роботи"
+            prompt = "Ви дійсно бажаєте закрити LyoStalker?"
+        if not messagebox.askyesno(title, prompt, parent=self.root):
+            return
+
         self.running = False
         self.serial_reader.stop()
         for timer in (self.scan_after, self.update_after):
