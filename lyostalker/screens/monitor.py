@@ -5,6 +5,7 @@ from tkinter import ttk
 from pathlib import Path
 
 from lyostalker.config import APP_VERSION
+from lyostalker.ui_theme import ELEMENT
 
 
 ADD_COLUMN = "add_logger"
@@ -30,7 +31,7 @@ class MonitorScreen(ttk.Frame):
         super().__init__(parent)
         self.on_add_logger = on_add_logger
         self.selected_macs: list[str] = []
-        self.header_labels: dict[str, ttk.Widget] = {}
+        self.header_labels: dict[str, ttk.Label | ttk.Button] = {}
         self.header_columns: tuple[str, ...] = ()
         self.header_widths: dict[str, int] = {}
 
@@ -113,7 +114,14 @@ class MonitorScreen(ttk.Frame):
                 foreground="#1765B3",
             )
         self.top_frame.columnconfigure(1, weight=1)
+        self.top_frame.columnconfigure(2, minsize=ELEMENT["user_badge_width"] + 24)
         logo.grid(row=0, column=0, sticky="w", padx=(0, 25))
+        self.version_label = ttk.Label(
+            self.top_frame,
+            text=f"LyoStalker v{APP_VERSION}",
+            font=("Arial", 11, "bold"),
+        )
+        self.version_label.grid(row=1, column=2, sticky="e", padx=(0, 10), pady=(4, 0))
         self.cycle_info_label = ttk.Label(
             self.top_frame,
             text="ID циклу: —\nПрепарат: —\nПочаток: —",
@@ -121,12 +129,7 @@ class MonitorScreen(ttk.Frame):
             justify="center",
             anchor="center",
         )
-        self.cycle_info_label.grid(row=0, column=1, sticky="ew")
-        ttk.Label(
-            self.top_frame,
-            text=f"LyoStalker v{APP_VERSION}",
-            font=("Arial", 12, "bold"),
-        ).grid(row=0, column=2, sticky="e", padx=(20, 0))
+        self.cycle_info_label.grid(row=0, column=1, rowspan=2, sticky="ew")
 
     def set_cycle(self, metadata: dict[str, str], started_at) -> None:
         self.cycle_info_label.configure(
@@ -227,7 +230,9 @@ class MonitorScreen(ttk.Frame):
         self.tree_live.xview(*args)
         self.header_canvas.xview(*args)
 
-    def update_scrollbar(self, first: str, last: str) -> None:
-        self.scrollbar_x.set(first, last)
-        self.header_canvas.xview_moveto(first)
+    def update_scrollbar(self, first: float, last: float) -> None:
+        first_fraction = float(first)
+        last_fraction = float(last)
+        self.scrollbar_x.set(str(first_fraction), str(last_fraction))
+        self.header_canvas.xview_moveto(first_fraction)
 

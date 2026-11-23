@@ -18,8 +18,9 @@ from lyostalker.config import (
     RECORD_INTERVAL_SECONDS,
     UI_REFRESH_MS,
 )
-from lyostalker.models import CycleMetadata, HistoryRecord, LoggerDevice
+from lyostalker.models import CycleDraft, CycleMetadata, HistoryRecord, LoggerDevice
 from lyostalker.screens.completed_cycle import CompletedCycleScreen, show_temperature_graph
+from lyostalker.screens.components import UserBadge
 from lyostalker.screens.load_info import LoadInfoScreen
 from lyostalker.screens.logger_selection import LoggerSelectionScreen
 from lyostalker.screens.main_menu import MainMenuScreen
@@ -43,6 +44,7 @@ class LyoStalkerApp:
         self.history: list[HistoryRecord] = []
         self.selected_macs: list[str] = []
         self.logger_placements: dict[str, dict] = {}
+        self.pending_load: CycleDraft | None = None
         self.metadata: CycleMetadata | None = None
         self.completed_cycle: dict | None = None
         self.started_at: datetime | None = None
@@ -71,7 +73,11 @@ class LyoStalkerApp:
             on_continue_monitoring=self.continue_monitoring,
             on_logout=self.logout,
         )
-        self.load_info_screen = LoadInfoScreen(root, self.show_main_menu, self.continue_to_scan)
+        self.load_info_screen = LoadInfoScreen(
+            root,
+            self.cancel_load_preparation,
+            self.continue_to_scan,
+        )
         self.logger_screen = LoggerSelectionScreen(
             root, self.show_load_info, self.start_scan, self.confirm_selection
         )
@@ -102,6 +108,8 @@ class LyoStalkerApp:
         ]
         for screen in self.screens:
             screen.place(x=0, y=0, relwidth=1, relheight=1)
+        self.user_badge = UserBadge(root)
+        self.user_badge.place_forget()
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.show_welcome()
@@ -132,6 +140,12 @@ class LyoStalkerApp:
 
     def show_screen(self, screen: tk.Misc) -> None:
         screen.tkraise()
+        if self.authenticated_user is None or screen is self.welcome_screen:
+            self.user_badge.place_forget()
+            return
+        self.user_badge.set_user(self.authenticated_user)
+        self.user_badge.place(relx=1.0, x=-16, y=6, anchor="ne")
+        self.user_badge.tkraise()
 
     def show_welcome(self) -> None:
         self.show_screen(self.welcome_screen)
@@ -186,21 +200,33 @@ class LyoStalkerApp:
         self.show_screen(self.load_info_screen)
 
     def prepare_new_cycle(self) -> None:
-        try:
-            cycle_id = self.storage.allocate_cycle_id()
-        except OSError as error:
-            messagebox.showerror("ID циклу", f"Не вдалося створити ID циклу: {error}")
-            return
-        self.load_info_screen.set_cycle_id(cycle_id)
+        self.pending_load = None
+        self.load_info_screen.clear_validation_error()
+        self.load_info_screen.set_cycle_id("Буде присвоєно під час запуску")
         self.show_load_info()
 
+    def cancel_load_preparation(self) -> None:
+        self.pending_load = None
+        self.load_info_screen.clear_validation_error()
+        self.show_main_menu()
+
     def continue_to_scan(self) -> None:
+        self.pending_load = None
         values = self.load_info_screen.get_values()
-        if not values["product"] or not values["batch"]:
-            messagebox.showwarning("Інформація про завантаження", "Заповніть препарат і серію.")
+        missing_fields = []
+        if not values["product"].strip():
+            missing_fields.append("Препарат")
+        if not values["batch"].strip():
+            missing_fields.append("Серію")
+        if missing_fields:
+            self.load_info_screen.show_validation_error(
+                "Заповніть обов’язкові поля: " + ", ".join(missing_fields) + "."
+            )
+            field_to_focus = "product" if "Препарат" in missing_fields else "batch"
+            self.load_info_screen.entries[field_to_focus].focus_set()
             return
-        self.metadata = CycleMetadata(
-            cycle_id=values["cycle_id"],
+        self.load_info_screen.clear_validation_error()
+        self.pending_load = CycleDraft(
             product=values["product"],
             batch=values["batch"],
             notes=values["notes"],
@@ -238,18 +264,62 @@ class LyoStalkerApp:
         self.start_measurement()
 
     def start_measurement(self) -> None:
-        if self.metadata is None:
+        if self.pending_load is None:
             return
-        self.started_at = datetime.now()
+
+        try:
+            cycle_id = self.storage.allocate_cycle_id()
+        except OSError as error:
+            messagebox.showerror("ID циклу", f"Не вдалося створити ID циклу: {error}")
+            return
+
+        metadata = CycleMetadata(
+            cycle_id=cycle_id,
+            product=self.pending_load.product,
+            batch=self.pending_load.batch,
+            notes=self.pending_load.notes,
+        )
+        started_at = datetime.now()
+        cycle = {
+            "metadata": metadata.to_dict(),
+            "started_at": started_at.isoformat(timespec="seconds"),
+            "registrars": self._cycle_registrars(),
+            "records": [],
+        }
+        try:
+            self.storage.save_cycle(cycle)
+        except OSError as error:
+            messagebox.showerror(
+                "Створення циклу",
+                f"Не вдалося зберегти початкові відомості циклу: {error}",
+            )
+            return
+
+        self.metadata = metadata
+        self.started_at = started_at
         self.finished_at = None
         self.completed_cycle = None
+        self.pending_load = None
         self.measurement_active = True
         self.history.clear()
         self.current_record_time = None
+        self.load_info_screen.set_cycle_id(cycle_id)
         self.monitor_screen.set_selected_loggers(self.selected_macs)
         self.monitor_screen.set_cycle(self.metadata.to_dict(), self.started_at)
         self.show_screen(self.monitor_screen)
         self._render_monitor()
+
+    def _cycle_registrars(self) -> list[dict]:
+        return [
+            {
+                "mac": mac,
+                "label": self.sensor_label(mac),
+                "rssi": self.devices.get(mac, LoggerDevice(mac)).rssi,
+                "voltage": self.devices.get(mac, LoggerDevice(mac)).voltage,
+                **self.logger_placements.get(mac, {}),
+            }
+            for mac in self.selected_macs
+        ]
 
     def stop_measurement(self) -> None:
         if not self.measurement_active or self.started_at is None or self.metadata is None:
@@ -260,16 +330,7 @@ class LyoStalkerApp:
             "metadata": self.metadata.to_dict(),
             "started_at": self.started_at.isoformat(timespec="seconds"),
             "finished_at": self.finished_at.isoformat(timespec="seconds"),
-            "registrars": [
-                {
-                    "mac": mac,
-                    "label": self.sensor_label(mac),
-                    "rssi": self.devices.get(mac, LoggerDevice(mac)).rssi,
-                    "voltage": self.devices.get(mac, LoggerDevice(mac)).voltage,
-                    **self.logger_placements.get(mac, {}),
-                }
-                for mac in self.selected_macs
-            ],
+            "registrars": self._cycle_registrars(),
             "records": [
                 {"time": record.time.isoformat(timespec="seconds"), "values": record.values.copy()}
                 for record in self.history

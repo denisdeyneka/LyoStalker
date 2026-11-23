@@ -17,6 +17,7 @@ COLOR = {
     "icon_background": "#EDF2F7",
     "menu_hover": "#F7FAFC",
     "menu_pressed": "#EAF1F7",
+    "error": "#B42318",
 }
 
 FONT_FAMILY = "Arial"
@@ -32,6 +33,9 @@ FONT_SIZE = {
     "menu_description": 13,
     "menu_icon": 25,
     "menu_status": 10,
+    "user_name": 12,
+    "user_icon": 14,
+    "load_title": 23,
 }
 
 ELEMENT = {
@@ -47,6 +51,12 @@ ELEMENT = {
     "menu_tile_height": 142,
     "menu_icon_size": 48,
     "menu_description_width": 320,
+    "load_form_width": 700,
+    "load_form_height": 450,
+    "load_form_padding_x": 42,
+    "load_form_padding_y": 24,
+    "user_badge_width": 220,
+    "user_badge_height": 40,
 }
 
 

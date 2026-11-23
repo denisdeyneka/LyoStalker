@@ -29,6 +29,15 @@ class HistoryRecord:
 
 
 @dataclass
+class CycleDraft:
+    """In-memory preparation data; it has no cycle ID until monitoring starts."""
+
+    product: str
+    batch: str
+    notes: str = ""
+
+
+@dataclass
 class CycleMetadata:
     cycle_id: str
     product: str
