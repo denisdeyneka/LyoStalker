@@ -3,12 +3,15 @@
 import math
 import queue
 import time
+import csv
+import sqlite3
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from uuid import uuid4
 
-from lyostalker.auth import AuthenticatedUser, authenticate as authenticate_credentials
+from lyostalker.auth import AuthenticatedUser
 from lyostalker.config import (
     BAUD_RATE,
     COM_PORT,
@@ -18,17 +21,30 @@ from lyostalker.config import (
     RECORD_INTERVAL_SECONDS,
     UI_REFRESH_MS,
 )
-from lyostalker.models import CycleDraft, CycleMetadata, HistoryRecord, LoggerDevice
+from lyostalker.models import (
+    CycleDraft,
+    CycleMetadata,
+    CycleSeries,
+    CycleSeriesDraft,
+    HistoryRecord,
+    LoggerDevice,
+)
 from lyostalker.screens.completed_cycle import CompletedCycleScreen, show_temperature_graph
 from lyostalker.screens.components import UserBadge
 from lyostalker.screens.load_info import LoadInfoScreen
 from lyostalker.screens.logger_selection import LoggerSelectionScreen
 from lyostalker.screens.main_menu import MainMenuScreen
 from lyostalker.screens.monitor import ADD_COLUMN, MonitorScreen
-from lyostalker.screens.welcome import WelcomeScreen
+from lyostalker.screens.welcome import PasswordSetupDialog, WelcomeScreen
+from lyostalker.screens.account_management import AccountManagementScreen
+from lyostalker.screens.audit_trail import AuditTrailScreen
 from lyostalker.services.ble_protocol import decode_packet
 from lyostalker.services.cycle_storage import CycleStorage
+from lyostalker.services.audit_export import write_csv as write_audit_csv, write_pdf as write_audit_pdf
+from lyostalker.services.audit_log import AuditAccessError, AuditIntegrityError, AuditLog
 from lyostalker.services.serial_reader import SerialReader
+from lyostalker.services.technical_log import TechnicalLog
+from lyostalker.services.user_accounts import AccountError, AccountView, UserAccountService
 from lyostalker.ui_theme import apply as apply_ui_theme
 
 
@@ -38,7 +54,18 @@ class LyoStalkerApp:
         self.project_dir = project_dir
         apply_ui_theme()
         self.storage = CycleStorage(project_dir)
-        self.serial_reader = SerialReader(COM_PORT, BAUD_RATE)
+        self.account_service = UserAccountService(project_dir)
+        self.technical_log = TechnicalLog(project_dir)
+        self.audit_log = AuditLog(project_dir)
+        self.startup_audit_error: str | None = None
+        try:
+            self.audit_session_id: str | None = self.audit_log.start_session()
+            self.technical_log.info(f"Application session started: {self.audit_session_id}")
+        except AuditIntegrityError as error:
+            self.audit_session_id = None
+            self.startup_audit_error = str(error)
+            self.technical_log.error("Audit journal integrity failure at startup", error)
+        self.serial_reader = SerialReader(COM_PORT, BAUD_RATE, self.technical_log)
 
         self.devices: dict[str, LoggerDevice] = {}
         self.history: list[HistoryRecord] = []
@@ -46,6 +73,7 @@ class LyoStalkerApp:
         self.logger_placements: dict[str, dict] = {}
         self.pending_load: CycleDraft | None = None
         self.metadata: CycleMetadata | None = None
+        self.series_records: list[dict[str, str | int]] = []
         self.completed_cycle: dict | None = None
         self.started_at: datetime | None = None
         self.finished_at: datetime | None = None
@@ -59,9 +87,10 @@ class LyoStalkerApp:
         self.running = True
         self.authenticated_user: AuthenticatedUser | None = None
         self.recovery_cycle_available = False
+        self._logger_states: dict[str, str] = {}
 
         self._configure_root()
-        self.welcome_screen = WelcomeScreen(root, self.login)
+        self.welcome_screen = WelcomeScreen(root, self.login, self.account_service.login_options())
         self.main_menu_screen = MainMenuScreen(
             root,
             on_monitoring=self.prepare_new_cycle,
@@ -97,6 +126,20 @@ class LyoStalkerApp:
             self.prepare_new_cycle,
             self.show_graph,
         )
+        self.account_screen = AccountManagementScreen(
+            root,
+            on_back=self.show_main_menu,
+            on_create=self.create_account_form,
+            on_edit=self.edit_account_form,
+            on_toggle=self.toggle_account,
+            on_reset=self.reset_account_password,
+        )
+        self.audit_screen = AuditTrailScreen(
+            root,
+            on_back=self.show_main_menu,
+            on_load=self.load_audit_page,
+            on_export=self.export_audit_trail,
+        )
 
         self.screens = [
             self.welcome_screen,
@@ -105,6 +148,8 @@ class LyoStalkerApp:
             self.logger_screen,
             self.monitor_screen,
             self.completed_screen,
+            self.account_screen,
+            self.audit_screen,
         ]
         for screen in self.screens:
             screen.place(x=0, y=0, relwidth=1, relheight=1)
@@ -113,6 +158,12 @@ class LyoStalkerApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.show_welcome()
+        if self.startup_audit_error:
+            self.root.after(100, lambda: messagebox.showwarning(
+                "Аудиторський слід",
+                f"Виявлено порушення цілісності журналу. Перегляд для ADMIN доступний, зміни даних призупинені.\n\n{self.startup_audit_error}",
+                parent=self.root,
+            ))
         self._schedule_update()
 
     def _configure_root(self) -> None:
@@ -148,6 +199,7 @@ class LyoStalkerApp:
         self.user_badge.tkraise()
 
     def show_welcome(self) -> None:
+        self.welcome_screen.set_users(self.account_service.login_options())
         self.show_screen(self.welcome_screen)
 
     def show_main_menu(self) -> None:
@@ -155,19 +207,99 @@ class LyoStalkerApp:
         self.show_screen(self.main_menu_screen)
 
     def logout(self) -> None:
+        if self.authenticated_user is not None:
+            self._record_event(
+                category="AUTH",
+                event_type="logout_succeeded",
+                description="Користувач вийшов із системи.",
+                object_type="user_account",
+                object_id=self.authenticated_user.user_id,
+            )
         self.authenticated_user = None
         self.welcome_screen.clear_password()
         self.show_welcome()
 
     def login(self) -> None:
-        display_name, password = self.welcome_screen.get_credentials()
-        user = authenticate_credentials(display_name, password)
+        user_id, password = self.welcome_screen.get_credentials()
+        attempt = self.account_service.attempt_login(user_id, password)
         self.welcome_screen.clear_password()
+        account_label = self.account_service.account_label(user_id) if user_id else None
+        if attempt.status in {"invalid", "locked_now"}:
+            self._record_event(
+                category="AUTH", event_type="login_failed",
+                description="Невдала спроба входу.", object_type="user_account",
+                object_id=user_id or None, outcome="FAILURE",
+                details={"failed_attempts_in_window": attempt.failed_count},
+                attempted_account=account_label,
+            )
+        if attempt.status == "account_blocked":
+            self._record_event(
+                category="AUTH", event_type="blocked_account_login_attempt",
+                description="Спроба входу під заблокованим обліковим записом.",
+                object_type="user_account", object_id=user_id, outcome="FAILURE",
+                attempted_account=account_label,
+            )
+            messagebox.showerror("Авторизація", "Обліковий запис заблоковано.")
+            return
+        if attempt.status in {"locked", "locked_now"}:
+            event_type = "login_attempt_during_lock" if attempt.status == "locked" else "login_temporarily_locked"
+            self._record_event(
+                category="SECURITY", event_type=event_type,
+                description=("Спробу входу відхилено через тимчасове блокування." if attempt.status == "locked" else "Вхід тимчасово заблоковано після п’яти невдалих спроб."),
+                object_type="user_account", object_id=user_id or None, outcome="FAILURE" if attempt.status == "locked" else "WARNING",
+                details={"failed_attempts": attempt.failed_count, "locked_until_utc": attempt.locked_until},
+                attempted_account=account_label,
+            )
+            messagebox.showerror("Авторизація", "Забагато невдалих спроб. Спробуйте через 60 секунд.")
+            return
+        user = attempt.user
         if user is None:
             messagebox.showerror("Авторизація", "Невірне ім’я або пароль.")
             return
+        if attempt.status == "password_setup" or self.account_service.needs_password(user.user_id):
+            self._record_event(
+                category="AUTH", event_type="first_login_password_setup_started",
+                description="Користувач розпочав первинне налаштування пароля.",
+                object_type="user_account", object_id=user.user_id, outcome="NEEDS_SETUP",
+                attempted_account=user.display_name, system_actor=True,
+            )
+            PasswordSetupDialog(self.root, user, lambda new, confirm: self.set_first_password(user, new, confirm))
+            return
+        self._complete_login(user)
+
+    def set_first_password(self, user: AuthenticatedUser, password: str, confirmation: str) -> bool:
+        if not self._ensure_journal_healthy():
+            return False
+        try:
+            self.account_service.set_initial_password(user.user_id, password, confirmation)
+        except (AccountError, OSError) as error:
+            technical_ref = self.technical_log.error("Initial password setup failed", error) if isinstance(error, OSError) else None
+            self._record_event(
+                category="SECURITY", event_type="password_setup_failed",
+                description="Не вдалося встановити пароль під час першого входу.",
+                object_type="user_account", object_id=user.user_id, outcome="FAILURE",
+                details={"reason": str(error), "technical_ref": technical_ref},
+                attempted_account=user.display_name, system_actor=True,
+            )
+            messagebox.showerror("Створення пароля", str(error))
+            return False
+        self._record_event(
+            category="SECURITY", event_type="initial_password_set",
+            description="Користувач установив пароль під час першого входу.",
+            object_type="user_account", object_id=user.user_id,
+            attempted_account=user.display_name, system_actor=True,
+        )
+        self._complete_login(user, show_menu_after_password_setup=True)
+        return True
+
+    def _complete_login(self, user: AuthenticatedUser, *, show_menu_after_password_setup: bool = False) -> None:
         self.authenticated_user = user
-        if user.role == "ADMIN":
+        self._record_event(
+            category="AUTH", event_type="login_succeeded",
+            description="Успішний вхід користувача.",
+            object_type="user_account", object_id=user.user_id, actor=user,
+        )
+        if user.role == "ADMIN" or show_menu_after_password_setup:
             self.show_main_menu()
         else:
             self.prepare_new_cycle()
@@ -188,10 +320,304 @@ class LyoStalkerApp:
         self._show_unavailable_section("Налаштування")
 
     def open_audit_trail(self) -> None:
-        self._show_unavailable_section("Аудиторський слід")
+        if not self._is_admin():
+            return
+        try:
+            actor = self._current_user()
+            options = self.audit_log.filter_options(actor)
+            self.audit_screen.set_filter_options(options, self.account_service.list_accounts())
+        except (AuditAccessError, OSError, sqlite3.Error) as error:
+            self.technical_log.exception("Failed to initialize audit screen")
+            self.show_screen(self.audit_screen)
+            self.audit_screen.show_error(f"Не вдалося відкрити аудиторський слід: {error}")
+            return
+        filters = self.audit_screen.collect_filters()
+        self.audit_screen.filters = filters
+        self.audit_screen.offset = 0
+        self.show_screen(self.audit_screen)
+        self.load_audit_page(filters, 0)
+
+    def load_audit_page(self, filters: dict[str, str], offset: int) -> None:
+        if not self._is_admin():
+            self.show_main_menu()
+            return
+        try:
+            actor = self._current_user()
+            integrity_ok, integrity_message = self.audit_log.verify_integrity(actor)
+            events, total = self.audit_log.query(actor, filters, offset=offset)
+            self.audit_screen.show_events(events, total, integrity_ok, integrity_message)
+        except (AuditAccessError, AuditIntegrityError, OSError, sqlite3.Error, ValueError) as error:
+            self.technical_log.exception("Failed to load audit events")
+            self.audit_screen.show_error(f"Не вдалося завантажити аудиторський слід: {error}")
+
+    def export_audit_trail(self, file_format: str, filters: dict[str, str]) -> None:
+        if not self._is_admin():
+            return
+        if file_format not in {"csv", "pdf"}:
+            return
+        actor = self._current_user()
+        events: list[dict] = []
+        try:
+            integrity_ok, integrity_message = self.audit_log.verify_integrity(actor)
+            if not integrity_ok:
+                messagebox.showerror("Експорт аудиту", f"Експорт заблоковано через помилку цілісності: {integrity_message}")
+                return
+            events, _ = self.audit_log.query(actor, filters, limit=None)
+            readable_filters = self._readable_audit_filters(filters)
+            filter_text = "\n".join(f"{key}: {value}" for key, value in readable_filters.items()) or "Без фільтрів"
+            if not messagebox.askyesno(
+                "Підтвердження експорту",
+                f"Буде включено {len(events)} подій із такими фільтрами:\n\n{filter_text}\n\nПродовжити?",
+            ):
+                return
+            extension = file_format
+            path = filedialog.asksaveasfilename(
+                title="Експорт аудиторського сліду",
+                defaultextension=f".{extension}",
+                filetypes=[("CSV", "*.csv")] if file_format == "csv" else [("PDF", "*.pdf")],
+                initialfile=f"audit_trace.{extension}",
+            )
+            if not path:
+                return
+            if file_format == "csv":
+                write_audit_csv(events, path)
+            else:
+                write_audit_pdf(events, path, readable_filters)
+        except Exception as error:
+            technical_ref = self.technical_log.error("Audit export failed", error)
+            try:
+                self._record_event(
+                    category="EXPORT", event_type="audit_export_failed",
+                    description=f"Не вдалося експортувати аудиторський слід у {file_format.upper()}.",
+                    object_type="audit_trail", outcome="FAILURE",
+                    details={"format": file_format.upper(), "filters": filters, "technical_ref": technical_ref},
+                    actor=actor,
+                )
+            except Exception:
+                pass
+            messagebox.showerror("Експорт аудиту", f"Експорт не виконано: {error}")
+            return
+        self._record_event(
+            category="EXPORT", event_type="audit_export_succeeded",
+            description=f"Експортовано аудиторський слід у форматі {file_format.upper()}.",
+            object_type="audit_trail", outcome="SUCCESS",
+            details={"format": file_format.upper(), "filters": filters, "event_count": len(events), "file_name": Path(path).name},
+            actor=actor,
+        )
+        self.load_audit_page(filters, self.audit_screen.offset)
+        messagebox.showinfo("Експорт аудиту", f"Експортовано подій: {len(events)}")
+
+    def _readable_audit_filters(self, filters: dict[str, str]) -> dict[str, str]:
+        labels = {account.user_id: account.display_name for account in self.account_service.list_accounts()}
+        result: dict[str, str] = {}
+        names = {
+            "start_date": "Від дати",
+            "end_date": "До дати",
+            "user_id": "Користувач",
+            "category": "Категорія",
+            "outcome": "Результат",
+            "query": "Пошук в описі",
+            "cycle_id": "ID циклу",
+            "series": "Серія",
+        }
+        for key, value in filters.items():
+            if not value:
+                continue
+            display = "SYSTEM" if key == "user_id" and value == "__SYSTEM__" else labels.get(value, value) if key == "user_id" else value
+            result[names.get(key, key)] = display
+        return result
 
     def open_account_management(self) -> None:
-        self._show_unavailable_section("Управління обліковими записами")
+        if self.authenticated_user is None or self.authenticated_user.role != "ADMIN":
+            messagebox.showerror("Доступ заборонено", "Керування обліковими записами доступне лише ADMIN.")
+            return
+        if not self._ensure_journal_healthy():
+            return
+        self.account_screen.refresh(self.account_service.list_accounts(), self.authenticated_user.user_id)
+        self.show_screen(self.account_screen)
+
+    def create_account_form(self) -> None:
+        if not self._is_admin() or not self._ensure_journal_healthy():
+            return
+        self.account_screen.show_editor(None, self._create_account)
+
+    def _create_account(self, first_name: str, last_name: str, role: str) -> bool:
+        try:
+            account = self.account_service.create_account(first_name, last_name, role, self._current_user())
+        except (AccountError, OSError) as error:
+            self._record_account_failure("account_create_failed", None, f"{first_name} {last_name}".strip(), error, {"attempted_role": role})
+            self.account_screen.show_notice(str(error), is_error=True)
+            return False
+        self._record_account_audit("account_created", account, {"new": {"first_name": account.first_name, "last_name": account.last_name, "role": account.role, "active": account.active}})
+        self._refresh_account_views()
+        self.account_screen.show_notice("Обліковий запис створено.")
+        return True
+
+    def edit_account_form(self, account: AccountView) -> None:
+        if not self._is_admin() or not self._ensure_journal_healthy():
+            return
+        self.account_screen.show_editor(account, lambda first, last, role: self._update_account(account, first, last, role))
+
+    def _update_account(self, account: AccountView, first_name: str, last_name: str, role: str) -> bool:
+        try:
+            updated = self.account_service.update_account(account.user_id, first_name, last_name, role, self._current_user())
+        except (AccountError, OSError) as error:
+            self._record_account_failure("account_update_failed", account.user_id, account.display_name, error, {
+                "old": {"first_name": account.first_name, "last_name": account.last_name, "role": account.role},
+                "attempted_new": {"first_name": first_name, "last_name": last_name, "role": role},
+            })
+            self.account_screen.show_notice(str(error), is_error=True)
+            return False
+        if account.display_name != updated.display_name:
+            self._record_account_audit("account_name_changed", updated, {
+                "old": {"first_name": account.first_name, "last_name": account.last_name},
+                "new": {"first_name": updated.first_name, "last_name": updated.last_name},
+            })
+        if account.role != updated.role:
+            self._record_account_audit("account_role_changed", updated, {"old": {"role": account.role}, "new": {"role": updated.role}})
+        self._refresh_account_views()
+        self.account_screen.show_notice("Дані облікового запису збережено.")
+        return True
+
+    def toggle_account(self, account: AccountView) -> None:
+        if not self._is_admin() or not self._ensure_journal_healthy():
+            return
+        active = not account.active
+        action = "АКТИВУВАТИ" if active else "ЗАБЛОКУВАТИ"
+        verb = "повторно активувати" if active else "заблокувати"
+        self.account_screen.show_confirmation(
+            f"Підтвердити дію: {verb} обліковий запис {account.display_name}?",
+            action,
+            lambda: self._apply_account_status(account, active),
+        )
+
+    def _apply_account_status(self, account: AccountView, active: bool) -> None:
+        try:
+            updated = self.account_service.set_active(account.user_id, active, self._current_user())
+        except (AccountError, OSError) as error:
+            self._record_account_failure("account_status_change_failed", account.user_id, account.display_name, error, {"old_active": account.active, "attempted_active": active})
+            self.account_screen.show_notice(str(error), is_error=True)
+        else:
+            self._record_account_audit(
+                "account_reactivated" if active else "account_blocked", updated,
+                {"old": {"active": account.active}, "new": {"active": updated.active}},
+            )
+            self.account_screen.show_notice("Обліковий запис активовано." if active else "Обліковий запис заблоковано.")
+        self._refresh_account_views()
+
+    def reset_account_password(self, account: AccountView) -> None:
+        if not self._is_admin() or not self._ensure_journal_healthy():
+            return
+        self.account_screen.show_confirmation(
+            f"Скинути пароль для {account.display_name}? Під час наступного входу користувач створить новий пароль.",
+            "СКИНУТИ ПАРОЛЬ",
+            lambda: self._apply_password_reset(account),
+        )
+
+    def _apply_password_reset(self, account: AccountView) -> None:
+        try:
+            self.account_service.reset_password(account.user_id, self._current_user())
+        except (AccountError, OSError) as error:
+            self._record_account_failure("password_reset_failed", account.user_id, account.display_name, error)
+            self.account_screen.show_notice(str(error), is_error=True)
+        else:
+            self._record_account_audit("password_reset", account, {"new": {"needs_password_setup": True}})
+            self.account_screen.show_notice(f"Пароль для {account.display_name} скинуто. Потрібно створити новий під час наступного входу.")
+        self._refresh_account_views()
+
+    def _record_account_audit(self, action: str, account: AccountView, details: dict | None = None) -> None:
+        descriptions = {
+            "account_created": "Створено обліковий запис.",
+            "account_name_changed": "Змінено ім’я або прізвище користувача.",
+            "account_role_changed": "Змінено роль користувача.",
+            "account_blocked": "Обліковий запис заблоковано.",
+            "account_reactivated": "Обліковий запис повторно активовано.",
+            "password_reset": "Скинуто пароль; потрібне первинне налаштування.",
+        }
+        try:
+            self._record_event(
+                category="USER_ACCOUNT", event_type=action,
+                description=descriptions.get(action, action), object_type="user_account",
+                object_id=account.user_id, details={"target_name": account.display_name, **(details or {})},
+                actor=self._current_user(),
+            )
+        except (OSError, AuditIntegrityError, AccountError) as error:
+            self.account_screen.show_notice(
+                f"Облікову дію збережено, але не вдалося додати запис до журналу: {error}", is_error=True
+            )
+
+    def _record_account_failure(
+        self, action: str, user_id: str | None, user_name: str, error: Exception, details: dict | None = None
+    ) -> None:
+        technical_ref = self.technical_log.error(f"Account operation failed: {action}", error) if isinstance(error, OSError) else None
+        self._record_event(
+            category="USER_ACCOUNT", event_type=action,
+            description="Адміністративну дію з обліковим записом не виконано.",
+            object_type="user_account", object_id=user_id, outcome="FAILURE",
+            details={"target_name": user_name, "reason": str(error), "technical_ref": technical_ref, **(details or {})},
+            actor=self.authenticated_user,
+        )
+
+    def _record_event(
+        self,
+        *,
+        category: str,
+        event_type: str,
+        description: str,
+        object_type: str = "",
+        object_id: str | None = None,
+        outcome: str = "SUCCESS",
+        details: dict | None = None,
+        actor: AuthenticatedUser | None = None,
+        attempted_account: str | None = None,
+        system_actor: bool = False,
+        strict: bool = False,
+    ) -> dict:
+        try:
+            return self.audit_log.record(
+                None if system_actor else (actor if actor is not None else self.authenticated_user),
+                category=category,
+                event_type=event_type,
+                description=description,
+                object_type=object_type,
+                object_id=object_id,
+                outcome=outcome,
+                details=details,
+                attempted_account=attempted_account,
+            )
+        except (OSError, AuditIntegrityError, sqlite3.Error) as error:
+            technical_ref = self.technical_log.error(f"Audit event write failed: {event_type}", error)
+            if strict:
+                raise
+            messagebox.showwarning("Аудиторський слід", f"Подію не вдалося зберегти. Код технічного журналу: {technical_ref}")
+            return {}
+
+    def _refresh_account_views(self) -> None:
+        current_id = self.authenticated_user.user_id if self.authenticated_user else ""
+        self.account_screen.refresh(self.account_service.list_accounts(), current_id)
+        self.welcome_screen.set_users(self.account_service.login_options())
+
+    def _is_admin(self) -> bool:
+        if self.authenticated_user is None or self.authenticated_user.role != "ADMIN":
+            messagebox.showerror("Доступ заборонено", "Ця дія доступна лише ADMIN.")
+            return False
+        return True
+
+    def _current_user(self) -> AuthenticatedUser:
+        if not self._is_admin() or self.authenticated_user is None:
+            raise AccountError("Потрібно увійти під обліковим записом ADMIN.")
+        return self.authenticated_user
+
+    def _ensure_journal_healthy(self) -> bool:
+        healthy, reason = self.audit_log.check_integrity()
+        if not healthy:
+            messagebox.showerror(
+                "Аудиторський слід",
+                f"Операцію призупинено через помилку цілісності журналу:\n{reason}",
+                parent=self.root,
+            )
+            return False
+        return True
 
     def continue_monitoring(self) -> None:
         self._show_unavailable_section("Відновлення незавершеного циклу")
@@ -213,22 +639,56 @@ class LyoStalkerApp:
     def continue_to_scan(self) -> None:
         self.pending_load = None
         values = self.load_info_screen.get_values()
-        missing_fields = []
+        errors: list[str] = []
         if not values["product"].strip():
-            missing_fields.append("Препарат")
-        if not values["batch"].strip():
-            missing_fields.append("Серію")
-        if missing_fields:
-            self.load_info_screen.show_validation_error(
-                "Заповніть обов’язкові поля: " + ", ".join(missing_fields) + "."
-            )
-            field_to_focus = "product" if "Препарат" in missing_fields else "batch"
-            self.load_info_screen.entries[field_to_focus].focus_set()
+            errors.append("Вкажіть препарат.")
+
+        series_drafts: list[CycleSeriesDraft] = []
+        missing_series_data = False
+        invalid_quantity = False
+        focus_target: tuple[int, int] | None = None
+        for index, row in enumerate(values["series"]):
+            batch = row["batch"]
+            quantity_text = row["quantity"].strip()
+            if not batch.strip() or not quantity_text:
+                missing_series_data = True
+                if focus_target is None:
+                    focus_target = (index, 0 if not batch.strip() else 1)
+                continue
+            if not quantity_text.isascii() or not quantity_text.isdigit():
+                invalid_quantity = True
+                if focus_target is None:
+                    focus_target = (index, 1)
+                continue
+            try:
+                quantity = int(quantity_text)
+            except ValueError:
+                invalid_quantity = True
+                if focus_target is None:
+                    focus_target = (index, 1)
+                continue
+            if quantity <= 0:
+                invalid_quantity = True
+                if focus_target is None:
+                    focus_target = (index, 1)
+                continue
+            series_drafts.append(CycleSeriesDraft(batch=batch, quantity=quantity))
+
+        if missing_series_data:
+            errors.append("Для кожного рядка вкажіть серію та кількість.")
+        if invalid_quantity:
+            errors.append("Кількість має бути цілим числом більше нуля.")
+        if errors:
+            self.load_info_screen.show_validation_error(" ".join(errors))
+            if not values["product"].strip():
+                self.load_info_screen.entries["product"].focus_set()
+            elif focus_target is not None:
+                self.load_info_screen.series_entries[focus_target[0]][focus_target[1]].focus_set()
             return
         self.load_info_screen.clear_validation_error()
         self.pending_load = CycleDraft(
             product=values["product"],
-            batch=values["batch"],
+            series=series_drafts,
             notes=values["notes"],
         )
         self.start_scan()
@@ -266,36 +726,77 @@ class LyoStalkerApp:
     def start_measurement(self) -> None:
         if self.pending_load is None:
             return
+        if not self._ensure_journal_healthy():
+            return
 
         try:
             cycle_id = self.storage.allocate_cycle_id()
         except OSError as error:
+            technical_ref = self.technical_log.error("Failed to allocate cycle ID", error)
+            self._record_event(
+                category="DATA", event_type="cycle_start_failed",
+                description="Не вдалося призначити ID циклу.", object_type="cycle",
+                outcome="FAILURE", details={"technical_ref": technical_ref},
+            )
             messagebox.showerror("ID циклу", f"Не вдалося створити ID циклу: {error}")
             return
 
         metadata = CycleMetadata(
             cycle_id=cycle_id,
             product=self.pending_load.product,
-            batch=self.pending_load.batch,
             notes=self.pending_load.notes,
         )
+        series_records = [
+            CycleSeries(
+                record_id=uuid4().hex,
+                cycle_id=cycle_id,
+                batch=series.batch,
+                quantity=series.quantity,
+            ).to_dict()
+            for series in self.pending_load.series
+        ]
         started_at = datetime.now()
         cycle = {
             "metadata": metadata.to_dict(),
             "started_at": started_at.isoformat(timespec="seconds"),
+            "series": series_records,
             "registrars": self._cycle_registrars(),
             "records": [],
         }
         try:
             self.storage.save_cycle(cycle)
         except OSError as error:
+            technical_ref = self.technical_log.error("Failed to save initial cycle record", error)
+            self._record_event(
+                category="DATA", event_type="cycle_start_failed",
+                description="Не вдалося зберегти початкові дані циклу.",
+                object_type="cycle", object_id=cycle_id, outcome="FAILURE",
+                details={"technical_ref": technical_ref},
+            )
             messagebox.showerror(
                 "Створення циклу",
                 f"Не вдалося зберегти початкові відомості циклу: {error}",
             )
             return
 
+        try:
+            self._record_event(
+                category="CYCLE", event_type="cycle_started",
+                description="Розпочато новий цикл моніторингу.",
+                object_type="cycle", object_id=cycle_id,
+                details={
+                    "product": metadata.product,
+                    "series": [{"batch": item["batch"], "quantity": item["quantity"]} for item in series_records],
+                    "registrars": [registrar["mac"] for registrar in cycle["registrars"]],
+                },
+                strict=True,
+            )
+        except (AuditIntegrityError, sqlite3.Error, OSError) as error:
+            messagebox.showerror("Аудиторський слід", f"Цикл збережено, але подію запуску не вдалося зареєструвати. Перевірте журнал: {error}")
+            return
+
         self.metadata = metadata
+        self.series_records = series_records
         self.started_at = started_at
         self.finished_at = None
         self.completed_cycle = None
@@ -305,7 +806,11 @@ class LyoStalkerApp:
         self.current_record_time = None
         self.load_info_screen.set_cycle_id(cycle_id)
         self.monitor_screen.set_selected_loggers(self.selected_macs)
-        self.monitor_screen.set_cycle(self.metadata.to_dict(), self.started_at)
+        self.monitor_screen.set_cycle(
+            self.metadata.to_dict(),
+            self.started_at,
+            self.series_records,
+        )
         self.show_screen(self.monitor_screen)
         self._render_monitor()
 
@@ -330,6 +835,7 @@ class LyoStalkerApp:
             "metadata": self.metadata.to_dict(),
             "started_at": self.started_at.isoformat(timespec="seconds"),
             "finished_at": self.finished_at.isoformat(timespec="seconds"),
+            "series": [series.copy() for series in self.series_records],
             "registrars": self._cycle_registrars(),
             "records": [
                 {"time": record.time.isoformat(timespec="seconds"), "values": record.values.copy()}
@@ -337,10 +843,30 @@ class LyoStalkerApp:
             ],
         }
         self.completed_cycle = cycle
+        save_error: OSError | None = None
         try:
             self.storage.save_cycle(cycle)
         except OSError as error:
+            save_error = error
+            technical_ref = self.technical_log.error("Failed to save completed cycle", error)
+            self._record_event(
+                category="DATA", event_type="cycle_completion_save_failed",
+                description="Цикл зупинено, але фінальний файл циклу не вдалося зберегти.",
+                object_type="cycle", object_id=self.metadata.cycle_id,
+                outcome="FAILURE", details={"technical_ref": technical_ref},
+            )
             messagebox.showwarning("Збереження циклу", f"Не вдалося зберегти цикл автоматично: {error}")
+        if save_error is None:
+            self._record_event(
+                category="CYCLE", event_type="cycle_completed",
+                description="Моніторинг циклу штатно завершено.",
+                object_type="cycle", object_id=self.metadata.cycle_id,
+                details={
+                    "record_count": len(self.history),
+                    "product": self.metadata.product,
+                    "series": [{"batch": item["batch"], "quantity": item["quantity"]} for item in self.series_records],
+                },
+            )
         self.completed_screen.show_summary(self.cycle_summary_values())
         self.show_screen(self.completed_screen)
 
@@ -355,7 +881,18 @@ class LyoStalkerApp:
         values = [
             ("ID циклу", metadata["cycle_id"]),
             ("Препарат", metadata["product"]),
-            ("Серія", metadata["batch"]),
+        ]
+        series_records = self.completed_cycle.get("series", [])
+        if series_records:
+            for index, series in enumerate(series_records, start=1):
+                values.extend([
+                    (f"Серія {index}", str(series["batch"])),
+                    (f"Кількість {index}", str(series["quantity"])),
+                ])
+        elif metadata.get("batch"):
+            # Keep previously saved single-series cycles readable.
+            values.append(("Серія", metadata["batch"]))
+        values.extend([
             ("Примітки", metadata.get("notes") or "—"),
             ("Дата початку", started.strftime("%d.%m.%Y")),
             ("Час початку", started.strftime("%H:%M:%S")),
@@ -364,7 +901,7 @@ class LyoStalkerApp:
             ("Тривалість процесу", duration),
             ("Кількість регістраторів", str(len(self.completed_cycle["registrars"]))),
             ("Кількість записів", str(len(self.completed_cycle["records"]))),
-        ]
+        ])
         temperatures = [
             value
             for record in self.completed_cycle["records"]
@@ -382,6 +919,8 @@ class LyoStalkerApp:
         if self.completed_cycle is None:
             messagebox.showinfo("Експорт", "Спочатку зупиніть вимірювання.")
             return
+        if not self._ensure_journal_healthy():
+            return
         path = filedialog.asksaveasfilename(
             title="Експорт даних датчиків",
             defaultextension=".csv",
@@ -390,14 +929,49 @@ class LyoStalkerApp:
         )
         if not path:
             return
-        self.storage.export_csv(self.completed_cycle, path)
+        cycle_id = self.completed_cycle["metadata"]["cycle_id"]
+        try:
+            self.storage.export_csv(self.completed_cycle, path)
+        except (OSError, csv.Error) as error:
+            technical_ref = self.technical_log.error("Sensor data export failed", error)
+            self._record_event(
+                category="EXPORT", event_type="cycle_data_export_failed",
+                description="Не вдалося експортувати вимірювання циклу.",
+                object_type="cycle", object_id=cycle_id, outcome="FAILURE",
+                details={"format": "CSV", "technical_ref": technical_ref},
+            )
+            messagebox.showerror("Експорт даних", f"Експорт не виконано: {error}")
+            return
+        self._record_event(
+            category="EXPORT", event_type="cycle_data_export_succeeded",
+            description="Експортовано вимірювання циклу.", object_type="cycle", object_id=cycle_id,
+            details={"format": "CSV", "record_count": len(self.completed_cycle["records"]), "file_name": Path(path).name},
+        )
         messagebox.showinfo("Експорт", f"Дані збережено у файл:\n{path}")
 
     def generate_report(self) -> None:
         if self.completed_cycle is None:
             messagebox.showinfo("Звіт", "Спочатку зупиніть вимірювання.")
             return
-        self.storage.open_html_report(self.completed_cycle, self.cycle_summary_values())
+        if not self._ensure_journal_healthy():
+            return
+        cycle_id = self.completed_cycle["metadata"]["cycle_id"]
+        try:
+            report_path = self.storage.open_html_report(self.completed_cycle, self.cycle_summary_values())
+        except (OSError, ValueError) as error:
+            technical_ref = self.technical_log.error("Cycle report generation failed", error)
+            self._record_event(
+                category="REPORT", event_type="cycle_report_failed",
+                description="Не вдалося сформувати звіт циклу.", object_type="cycle", object_id=cycle_id,
+                outcome="FAILURE", details={"format": "HTML", "technical_ref": technical_ref},
+            )
+            messagebox.showerror("Звіт", f"Не вдалося сформувати звіт: {error}")
+            return
+        self._record_event(
+            category="REPORT", event_type="cycle_report_succeeded",
+            description="Сформовано звіт циклу.", object_type="cycle", object_id=cycle_id,
+            details={"format": "HTML", "file_name": report_path.name},
+        )
 
     def show_graph(self) -> None:
         if self.completed_cycle is None:
@@ -425,14 +999,40 @@ class LyoStalkerApp:
     def _process_message(self, message: dict) -> None:
         message_type = message.get("type")
         if message_type == "connection":
-            self.com_status = "Підключено" if message.get("connected") else "Немає підключення"
+            new_status = "Підключено" if message.get("connected") else "Немає підключення"
+            if new_status != self.com_status:
+                old_status = self.com_status
+                self.com_status = new_status
+                self._record_event(
+                    category="SYSTEM",
+                    event_type="receiver_connection_restored" if message.get("connected") else "receiver_connection_lost",
+                    description="Відновлено зв’язок з ESP32." if message.get("connected") else "Втрачено зв’язок з ESP32.",
+                    object_type="receiver", object_id=COM_PORT,
+                    outcome="SUCCESS" if message.get("connected") else "WARNING",
+                    details={
+                        "old_status": old_status,
+                        "new_status": new_status,
+                        "cycle_id": self.metadata.cycle_id if self.metadata else None,
+                        "technical_ref": message.get("technical_ref"),
+                    },
+                    system_actor=True,
+                )
             return
         if message_type == "status":
             event = message.get("event")
+            old_status = self.esp32_status
             if event == "started":
                 self.esp32_status = "Запущено"
             elif event == "running":
                 self.esp32_status = "Працює"
+            if self.esp32_status != old_status:
+                self._record_event(
+                    category="SYSTEM", event_type="receiver_status_changed",
+                    description=f"Стан ESP32 змінено: {old_status} → {self.esp32_status}.",
+                    object_type="receiver", object_id=COM_PORT,
+                    details={"old_status": old_status, "new_status": self.esp32_status, "cycle_id": self.metadata.cycle_id if self.metadata else None},
+                    system_actor=True,
+                )
             return
         if message_type != "advertisement":
             return
@@ -538,9 +1138,20 @@ class LyoStalkerApp:
         device = self.devices.get(mac)
         if device is None or device.last_seen is None:
             return "Очікування"
-        if (datetime.now() - device.last_seen).total_seconds() > OFFLINE_TIMEOUT_SECONDS:
-            return "Не в мережі"
-        return "У мережі"
+        status = "Не в мережі" if (datetime.now() - device.last_seen).total_seconds() > OFFLINE_TIMEOUT_SECONDS else "У мережі"
+        old_status = self._logger_states.get(mac)
+        if old_status in {"У мережі", "Не в мережі"} and status != old_status:
+            self._record_event(
+                category="DEVICE",
+                event_type="logger_connection_lost" if status == "Не в мережі" else "logger_connection_restored",
+                description=f"Зв’язок із реєстратором {self.sensor_label(mac)} {'втрачено' if status == 'Не в мережі' else 'відновлено'}.",
+                object_type="logger", object_id=self.sensor_label(mac),
+                outcome="WARNING" if status == "Не в мережі" else "SUCCESS",
+                details={"mac": mac, "old_status": old_status, "new_status": status, "cycle_id": self.metadata.cycle_id if self.metadata else None},
+                system_actor=True,
+            )
+        self._logger_states[mac] = status
+        return status
 
     def sensor_label(self, mac: str) -> str:
         device = self.devices.get(mac)
@@ -562,6 +1173,17 @@ class LyoStalkerApp:
             return
 
         self.running = False
+        try:
+            if self.audit_session_id is None:
+                raise AuditIntegrityError("Попередній сеанс не було зареєстровано через помилку цілісності.")
+            self.audit_log.end_session(
+                self.audit_session_id,
+                active_cycle_id=self.metadata.cycle_id if self.measurement_active and self.metadata else None,
+            )
+        except (OSError, AuditIntegrityError, sqlite3.Error) as error:
+            self.technical_log.error("Failed to record application shutdown", error)
+            messagebox.showwarning("Аудиторський слід", f"Не вдалося зареєструвати завершення програми: {error}")
+        self.technical_log.info(f"Application session ended: {self.audit_session_id}")
         self.serial_reader.stop()
         for timer in (self.scan_after, self.update_after):
             if timer is not None:
@@ -569,5 +1191,6 @@ class LyoStalkerApp:
                     self.root.after_cancel(timer)
                 except tk.TclError:
                     pass
+        self.technical_log.close()
         self.root.destroy()
 

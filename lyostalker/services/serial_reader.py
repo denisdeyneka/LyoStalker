@@ -4,14 +4,19 @@ import json
 import queue
 import threading
 import time
+from typing import TYPE_CHECKING
 
 import serial
 
+if TYPE_CHECKING:
+    from lyostalker.services.technical_log import TechnicalLog
+
 
 class SerialReader:
-    def __init__(self, port: str, baud_rate: int) -> None:
+    def __init__(self, port: str, baud_rate: int, technical_log: "TechnicalLog | None" = None) -> None:
         self.port = port
         self.baud_rate = baud_rate
+        self.technical_log = technical_log
         self.messages: queue.Queue[dict] = queue.Queue()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -43,11 +48,13 @@ class SerialReader:
                         continue
                     if isinstance(message, dict):
                         self.messages.put(message)
-            except serial.SerialException:
-                self.messages.put({"type": "connection", "connected": False})
+            except serial.SerialException as error:
+                error_ref = self.technical_log.error("Serial receiver connection failed", error) if self.technical_log else None
+                self.messages.put({"type": "connection", "connected": False, "technical_ref": error_ref, "error_type": "serial"})
                 self._stop_event.wait(2)
-            except Exception:
-                self.messages.put({"type": "connection", "connected": False})
+            except Exception as error:
+                error_ref = self.technical_log.error("Unexpected serial receiver error", error) if self.technical_log else None
+                self.messages.put({"type": "connection", "connected": False, "technical_ref": error_ref, "error_type": "unexpected"})
                 self._stop_event.wait(2)
             finally:
                 if connection is not None:

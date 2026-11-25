@@ -1,13 +1,13 @@
 """Launch the LyoStalker desktop application."""
 
 from pathlib import Path
-import tkinter as tk
+import customtkinter as ctk
 
 from lyostalker.app import LyoStalkerApp
 
 
 def main() -> None:
-    root = tk.Tk()
+    root = ctk.CTk()
     LyoStalkerApp(root, Path(__file__).resolve().parent)
     root.mainloop()
 

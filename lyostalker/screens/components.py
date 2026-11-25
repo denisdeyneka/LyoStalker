@@ -36,7 +36,16 @@ class UserBadge(ctk.CTkFrame):
             anchor="w",
         )
         self.name_label.grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=8)
+        self.role_label = ctk.CTkLabel(
+            self,
+            text="",
+            text_color=COLOR["muted"],
+            font=(FONT_FAMILY, FONT_SIZE["user_role"]),
+            anchor="w",
+        )
+        self.role_label.grid(row=0, column=2, sticky="e", padx=(0, 12), pady=8)
 
     def set_user(self, user: AuthenticatedUser | None) -> None:
-        """Show only the authenticated user's first and last name."""
+        """Show the user's name and a subdued lowercase role label."""
         self.name_label.configure(text=user.display_name if user else "")
+        self.role_label.configure(text=f"· {user.role.lower()}" if user else "")

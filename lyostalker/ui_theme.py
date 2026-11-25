@@ -35,6 +35,7 @@ FONT_SIZE = {
     "menu_status": 10,
     "user_name": 12,
     "user_icon": 14,
+    "user_role": 10,
     "load_title": 23,
 }
 
@@ -52,11 +53,15 @@ ELEMENT = {
     "menu_icon_size": 48,
     "menu_description_width": 320,
     "load_form_width": 700,
-    "load_form_height": 450,
+    "load_form_height": 500,
     "load_form_padding_x": 42,
-    "load_form_padding_y": 24,
+    "load_form_padding_y": 8,
     "user_badge_width": 220,
     "user_badge_height": 40,
+    "series_list_height": 84,
+    "series_quantity_width": 104,
+    "series_action_width": 32,
+    "series_row_height": 30,
 }
 
 

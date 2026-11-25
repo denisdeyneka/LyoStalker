@@ -29,25 +29,49 @@ class HistoryRecord:
 
 
 @dataclass
+class CycleSeriesDraft:
+    """One uncommitted series line in the load form."""
+
+    batch: str
+    quantity: int
+
+
+@dataclass
 class CycleDraft:
     """In-memory preparation data; it has no cycle ID until monitoring starts."""
 
     product: str
-    batch: str
+    series: list[CycleSeriesDraft] = field(default_factory=list)
     notes: str = ""
+
+
+@dataclass(frozen=True)
+class CycleSeries:
+    """Persisted series row linked to its cycle/load record."""
+
+    record_id: str
+    cycle_id: str
+    batch: str
+    quantity: int
+
+    def to_dict(self) -> dict[str, str | int]:
+        return {
+            "record_id": self.record_id,
+            "cycle_id": self.cycle_id,
+            "batch": self.batch,
+            "quantity": self.quantity,
+        }
 
 
 @dataclass
 class CycleMetadata:
     cycle_id: str
     product: str
-    batch: str
     notes: str = ""
 
     def to_dict(self) -> dict[str, str]:
         return {
             "cycle_id": self.cycle_id,
             "product": self.product,
-            "batch": self.batch,
             "notes": self.notes,
         }

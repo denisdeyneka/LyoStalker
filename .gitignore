@@ -17,3 +17,8 @@ __pycache__/
 *.tmp
 *.log
 .lyostalker_cycle_counter.json
+users.json
+audit_log.jsonl
+audit_log.sqlite3*
+audit_log.head
+lyostalker.log*

@@ -131,11 +131,25 @@ class MonitorScreen(ttk.Frame):
         )
         self.cycle_info_label.grid(row=0, column=1, rowspan=2, sticky="ew")
 
-    def set_cycle(self, metadata: dict[str, str], started_at) -> None:
+    def set_cycle(
+        self,
+        metadata: dict[str, str],
+        started_at,
+        series: list[dict[str, str | int]] | None = None,
+    ) -> None:
+        if series:
+            if len(series) == 1:
+                series_text = f"Серія: {series[0]['batch']}"
+            else:
+                series_text = f"Серій у завантаженні: {len(series)}"
+        elif metadata.get("batch"):
+            series_text = f"Серія: {metadata['batch']}"
+        else:
+            series_text = "Серій: —"
         self.cycle_info_label.configure(
             text=(
                 f"ID циклу: {metadata['cycle_id']}\n"
-                f"Препарат: {metadata['product']} · Серія: {metadata['batch']}\n"
+                f"Препарат: {metadata['product']} · {series_text}\n"
                 f"Початок: {started_at:%d.%m.%Y %H:%M:%S}"
             )
         )
