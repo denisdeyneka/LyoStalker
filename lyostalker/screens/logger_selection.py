@@ -1,140 +1,174 @@
-"""Timed logger search and logger selection screen."""
+"""Continuous discovery and manual assignment of BLE loggers."""
 
+import customtkinter as ctk
 import tkinter as tk
-from tkinter import ttk
+from collections.abc import Callable
+from typing import Any
+
+from lyostalker.models import LoggerDevice
+from lyostalker.ui_theme import COLOR, ELEMENT, FONT_FAMILY, FONT_SIZE
 
 
-class LoggerSelectionScreen(ttk.Frame):
-    def __init__(self, parent: tk.Misc, on_back, on_rescan, on_confirm) -> None:
-        super().__init__(parent)
-        self.on_confirm = on_confirm
-        self.selection_vars: dict[str, tk.BooleanVar] = {}
-        self.logger_vars: dict[str, dict[str, tk.StringVar]] = {}
+class LoggerRow(ctk.CTkFrame):
+    def __init__(self, parent: tk.Misc, mac: str, on_change: Callable[[], None]) -> None:
+        super().__init__(parent, fg_color=COLOR["surface"], corner_radius=ELEMENT["field_radius"], border_width=1, border_color=COLOR["border"])
+        self.mac = mac
+        self.selected = tk.BooleanVar(master=self, value=False)
+        self.in_product = tk.BooleanVar(master=self, value=False)
+        self.shelf = tk.StringVar(master=self, value="")
+        self.note = tk.StringVar(master=self, value="")
+        self._on_change = on_change
 
-        self.title = ttk.Label(self, text="Оберіть логери для моніторингу", font=("Arial", 20, "bold"))
-        self.title.pack(pady=(20, 10))
-        self.count_label = ttk.Label(self, text="", font=("Arial", 13))
-        self.count_label.pack(pady=(0, 10))
+        widths = (0.45, 2.1, 0.9, 0.85, 0.9, 1.05, 0.72, 1.35, 1.0)
+        for column, weight in enumerate(widths):
+            self.grid_columnconfigure(column, weight=max(1, round(weight * 10)))
 
-        self.scan_banner = ttk.Frame(self)
-        ttk.Label(self.scan_banner, text="Пошук логерів", font=("Arial", 15, "bold")).pack(pady=(8, 2))
-        self.progress = ttk.Progressbar(self.scan_banner, mode="indeterminate", length=450)
-        self.progress.pack(pady=2)
-        self.remaining_label = ttk.Label(self.scan_banner, text="", font=("Arial", 12))
-        self.remaining_label.pack(pady=(2, 8))
+        self.checkbox = ctk.CTkCheckBox(self, text="", variable=self.selected, command=self._selection_changed, width=30, checkbox_width=20, checkbox_height=20, corner_radius=5, fg_color=COLOR["primary"], hover_color=COLOR["primary_hover"], border_color=COLOR["border"])
+        self.checkbox.grid(row=0, column=0, rowspan=2, padx=(12, 5), pady=8)
 
-        container = ttk.Frame(self)
-        self.table_container = container
-        container.pack(fill="both", expand=True, padx=30, pady=10)
-        self.canvas = tk.Canvas(container, highlightthickness=0)
-        scrollbar = ttk.Scrollbar(container, orient="vertical", command=self.canvas.yview)
-        self.list_frame = ttk.Frame(self.canvas)
-        self.list_frame.bind(
-            "<Configure>",
-            lambda _event: self.canvas.configure(scrollregion=self.canvas.bbox("all")),
-        )
-        self.canvas_window = self.canvas.create_window((0, 0), window=self.list_frame, anchor="nw")
-        self.canvas.configure(yscrollcommand=scrollbar.set)
-        self.canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
-        self.canvas.bind(
-            "<Configure>",
-            lambda event: self.canvas.itemconfigure(self.canvas_window, width=event.width),
-        )
+        identity = ctk.CTkFrame(self, fg_color="transparent")
+        identity.grid(row=0, column=1, rowspan=2, sticky="ew", padx=6, pady=6)
+        self.serial_label = ctk.CTkLabel(identity, text="Серійний номер не визначено", text_color=COLOR["text"], font=(FONT_FAMILY, FONT_SIZE["field"], "bold"), anchor="w")
+        self.serial_label.pack(fill="x")
+        ctk.CTkLabel(identity, text=f"MAC: {mac}", text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["description"]), anchor="w").pack(fill="x")
 
-        buttons = ttk.Frame(self)
-        buttons.pack(fill="x", padx=30, pady=(5, 20))
-        self.back_button = ttk.Button(buttons, text="Назад", command=on_back)
-        self.back_button.pack(side="left")
-        self.rescan_button = ttk.Button(buttons, text="Повторити пошук", style="Action.TButton", command=on_rescan)
-        self.rescan_button.pack(side="left", padx=8)
-        self.confirm_button = ttk.Button(
-            buttons, text="Підтвердити вибір", style="Action.TButton", command=self.on_confirm
-        )
-        self.confirm_button.pack(side="right")
+        self.temperature_label = self._value_label(2)
+        self.rssi_label = self._value_label(3)
+        self.battery_label = self._value_label(4)
 
-    def begin_scan(self, duration_seconds: int) -> None:
-        self.title.configure(text="Пошук логерів")
-        self.count_label.configure(text="Пошук логерів — таблиця поки неактивна")
-        self.remaining_label.configure(text=f"Залишилося: {duration_seconds} с")
-        self.scan_banner.pack(fill="x", padx=30, pady=(8, 0), before=self.table_container)
-        for widget in self.list_frame.winfo_children():
-            widget.destroy()
-        self._create_header()
-        self.progress.start(10)
-        self._set_search_controls(True)
+        self.product_switch = ctk.CTkSwitch(self, text="Так", variable=self.in_product, onvalue=True, offvalue=False, command=on_change, switch_width=36, switch_height=20, progress_color=COLOR["primary"], button_color=COLOR["surface"], button_hover_color=COLOR["border"], font=(FONT_FAMILY, FONT_SIZE["description"]))
+        self.product_switch.grid(row=0, column=5, rowspan=2, sticky="w", padx=5, pady=7)
+        self.in_product.trace_add("write", self._update_probe_label)
 
-    def update_countdown(self, seconds: int) -> None:
-        self.remaining_label.configure(text=f"Залишилося: {seconds} с")
+        self.shelf_combo = ctk.CTkComboBox(self, values=[""] + [str(number) for number in range(1, 9)], variable=self.shelf, state="readonly", height=ELEMENT["field_height"], corner_radius=ELEMENT["field_radius"], border_color=COLOR["border"], fg_color=COLOR["surface"], font=(FONT_FAMILY, FONT_SIZE["field"]), dropdown_font=(FONT_FAMILY, FONT_SIZE["field"]), button_color=COLOR["primary"], button_hover_color=COLOR["primary_hover"], command=lambda _value: on_change())
+        self.shelf_combo.set("")
+        self.shelf_combo.grid(row=0, column=6, rowspan=2, sticky="ew", padx=5, pady=7)
 
-    def finish_scan(self, devices: dict, label_for_device) -> None:
-        self.progress.stop()
-        self.scan_banner.pack_forget()
-        self.title.configure(text="Оберіть логери для моніторингу")
-        self.count_label.configure(text=f"Пошук завершено · знайдено логерів: {len(devices)}")
-        for widget in self.list_frame.winfo_children():
-            widget.destroy()
-        self._create_header()
-        for mac, device in sorted(devices.items(), key=lambda item: label_for_device(item[0])):
-            self._create_logger_row(mac, device, label_for_device(mac))
-        self._set_search_controls(False)
+        self.note_entry = ctk.CTkEntry(self, textvariable=self.note, height=ELEMENT["field_height"], corner_radius=ELEMENT["field_radius"], border_color=COLOR["border"], fg_color=COLOR["surface"], font=(FONT_FAMILY, FONT_SIZE["field"]), placeholder_text="Примітки")
+        self.note_entry.grid(row=0, column=7, rowspan=2, sticky="ew", padx=5, pady=7)
+        self.note.trace_add("write", lambda *_args: on_change())
 
-    def _set_search_controls(self, searching: bool) -> None:
-        state = "disabled" if searching else "normal"
-        self.back_button.configure(state=state)
-        self.rescan_button.configure(state=state)
-        self.confirm_button.configure(state=state)
+        self.status_label = self._value_label(8)
+        self._update_controls()
 
-    def _create_header(self) -> None:
-        header = ttk.Frame(self.list_frame)
-        header.pack(fill="x", pady=(0, 5))
-        for label, width in [
-            ("Обрати", 8), ("ID логера", 18), ("Сигнал", 10),
-            ("Батарея", 10), ("Розташування", 20), ("№ полиці", 12), ("Нотатка", 28),
-        ]:
-            ttk.Label(header, text=label, width=width, font=("Arial", 10, "bold")).pack(side="left")
+    def _value_label(self, column: int) -> ctk.CTkLabel:
+        label = ctk.CTkLabel(self, text="—", text_color=COLOR["text"], font=(FONT_FAMILY, FONT_SIZE["field"]), anchor="w")
+        label.grid(row=0, column=column, rowspan=2, sticky="ew", padx=5, pady=7)
+        return label
 
-    def _create_logger_row(self, mac: str, device, device_label: str) -> None:
-        row = ttk.Frame(self.list_frame)
-        row.pack(fill="x", pady=3)
-        if mac not in self.selection_vars:
-            self.selection_vars[mac] = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row, variable=self.selection_vars[mac]).pack(side="left", padx=(10, 15))
-        ttk.Label(row, text=device_label, width=18, font=("Arial", 11)).pack(side="left")
-        rssi = "—" if device.rssi is None else f"{device.rssi} dBm"
-        ttk.Label(row, text=rssi, width=10).pack(side="left")
-        voltage = "—" if device.voltage is None else f"{device.voltage:.2f} V"
-        ttk.Label(row, text=voltage, width=10).pack(side="left")
+    def _selection_changed(self) -> None:
+        self._update_controls()
+        self._on_change()
 
-        if mac not in self.logger_vars:
-            self.logger_vars[mac] = {
-                "location": tk.StringVar(value="Не в продукті"),
-                "shelf": tk.StringVar(),
-                "note": tk.StringVar(),
-            }
-        fields = self.logger_vars[mac]
-        ttk.Combobox(
-            row,
-            textvariable=fields["location"],
-            values=("В продукті", "Не в продукті"),
-            state="readonly",
-            width=18,
-        ).pack(side="left", padx=2)
-        ttk.Entry(row, textvariable=fields["shelf"], width=10).pack(side="left", padx=2)
-        ttk.Entry(row, textvariable=fields["note"], width=24).pack(side="left", padx=2)
+    def _update_probe_label(self, *_args: Any) -> None:
+        self.product_switch.configure(text="Так" if self.in_product.get() else "Ні")
 
-    def get_selection(self, available_macs: set[str]) -> tuple[list[str], dict[str, dict]]:
-        selected = [
-            mac for mac, variable in self.selection_vars.items()
-            if mac in available_macs and variable.get()
-        ]
-        placements = {}
-        for mac in selected:
-            fields = self.logger_vars[mac]
-            placements[mac] = {
-                "in_product": fields["location"].get() == "В продукті",
-                "shelf": fields["shelf"].get().strip(),
-                "note": fields["note"].get().strip(),
-            }
+    def _update_controls(self) -> None:
+        enabled = self.selected.get()
+        self.configure(fg_color=COLOR["surface"] if enabled else COLOR["menu_hover"], border_color=COLOR["primary"] if enabled else COLOR["border"])
+        state = "normal" if enabled else "disabled"
+        self.product_switch.configure(state=state)
+        self.shelf_combo.configure(state="readonly" if enabled else "disabled")
+        self.note_entry.configure(state=state)
+
+    def update_device(self, device: LoggerDevice, label_for_device: Callable[[str], str], status: str) -> None:
+        self.serial_label.configure(text=label_for_device(self.mac))
+        self.temperature_label.configure(text="—" if device.temperature is None else f"{device.temperature:.1f} °C")
+        self.rssi_label.configure(text="—" if device.rssi is None else f"{device.rssi} dBm")
+        self.battery_label.configure(text="—" if device.voltage is None else f"{device.voltage:.2f} V")
+        self.status_label.configure(text=status, text_color=COLOR["primary"] if status == "У мережі" else COLOR["error"] if status == "Не в мережі" else COLOR["muted"])
+
+    def placement(self) -> dict[str, Any]:
+        return {
+            "in_product": bool(self.in_product.get()),
+            "shelf": self.shelf.get().strip(),
+            "note": self.note.get().strip(),
+        }
+
+
+class LoggerSelectionScreen(ctk.CTkFrame):
+    def __init__(self, parent: tk.Misc, on_back: Callable[[], None], on_rescan: Callable[[], None], on_confirm: Callable[[], None]) -> None:
+        super().__init__(parent, fg_color=COLOR["background"], corner_radius=0)
+        self._rows: dict[str, LoggerRow] = {}
+        self._search_active = False
+
+        header = ctk.CTkFrame(self, fg_color="transparent")
+        header.pack(fill="x", padx=ELEMENT["menu_outer_padding"], pady=(24, 10))
+        ctk.CTkLabel(header, text="ВИБІР ТА ПРИЗНАЧЕННЯ РЕЄСТРАТОРІВ", text_color=COLOR["text"], font=(FONT_FAMILY, FONT_SIZE["menu_title"], "bold"), anchor="w").pack(anchor="w")
+        self.error_label = ctk.CTkLabel(header, text="", text_color=COLOR["error"], font=(FONT_FAMILY, FONT_SIZE["description"]), anchor="w", justify="left", wraplength=1100)
+        self.error_label.pack(fill="x", pady=(4, 0))
+
+        search_card = ctk.CTkFrame(self, fg_color=COLOR["surface"], corner_radius=ELEMENT["corner_radius"], border_width=1, border_color=COLOR["border"])
+        search_card.pack(fill="x", padx=ELEMENT["menu_outer_padding"], pady=(0, 10))
+        self.search_title = ctk.CTkLabel(search_card, text="Пошук логерів", text_color=COLOR["primary"], font=(FONT_FAMILY, FONT_SIZE["section"], "bold"), anchor="w")
+        self.search_title.pack(side="left", padx=18, pady=12)
+        self.search_status = ctk.CTkLabel(search_card, text="Пошук ще не розпочато", text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["field"]), anchor="e")
+        self.search_status.pack(side="right", padx=18, pady=12)
+
+        table_card = ctk.CTkFrame(self, fg_color=COLOR["surface"], corner_radius=ELEMENT["corner_radius"], border_width=1, border_color=COLOR["border"])
+        table_card.pack(fill="both", expand=True, padx=ELEMENT["menu_outer_padding"], pady=(0, 12))
+        for column, weight in enumerate((1, 22, 9, 9, 9, 12, 8, 14, 11)):
+            table_card.grid_columnconfigure(column, weight=weight)
+        headings = ("Обрати", "Серійний номер", "Температура", "Рівень сигналу", "Батарея", "Розташування щупу", "Полиця", "Примітки", "Стан зв’язку")
+        for column, text in enumerate(headings):
+            ctk.CTkLabel(table_card, text=text, text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["description"], "bold"), anchor="w").grid(row=0, column=column, sticky="ew", padx=7, pady=(12, 6))
+        self.list_frame = ctk.CTkScrollableFrame(table_card, fg_color="transparent", corner_radius=0, scrollbar_button_color=COLOR["border"], scrollbar_button_hover_color=COLOR["muted"])
+        self.list_frame.grid(row=1, column=0, columnspan=len(headings), sticky="nsew", padx=8, pady=(0, 8))
+        table_card.grid_rowconfigure(1, weight=1)
+        for column, weight in enumerate((1, 22, 9, 9, 9, 12, 8, 14, 11)):
+            self.list_frame.grid_columnconfigure(column, weight=weight)
+        self.empty_label = ctk.CTkLabel(self.list_frame, text="Пошук триває. Регістратори ще не знайдені.", text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["field"]))
+        self.empty_label.grid(row=0, column=0, columnspan=len(headings), sticky="ew", pady=28)
+
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.pack(fill="x", padx=ELEMENT["menu_outer_padding"], pady=(0, 20))
+        ctk.CTkButton(buttons, text="←  НАЗАД", command=on_back, height=ELEMENT["button_height"], corner_radius=ELEMENT["field_radius"], fg_color=COLOR["surface"], hover_color=COLOR["menu_hover"], text_color=COLOR["primary"], border_width=1, border_color=COLOR["border"], font=(FONT_FAMILY, FONT_SIZE["button"], "bold")).pack(side="left")
+        ctk.CTkButton(buttons, text="ПОВТОРИТИ ПОШУК", command=on_rescan, height=ELEMENT["button_height"], corner_radius=ELEMENT["field_radius"], fg_color=COLOR["surface"], hover_color=COLOR["menu_hover"], text_color=COLOR["primary"], border_width=1, border_color=COLOR["border"], font=(FONT_FAMILY, FONT_SIZE["button"], "bold")).pack(side="left", padx=10)
+        ctk.CTkButton(buttons, text="ПІДТВЕРДИТИ ВИБІР", command=on_confirm, height=ELEMENT["button_height"], corner_radius=ELEMENT["field_radius"], fg_color=COLOR["primary"], hover_color=COLOR["primary_hover"], text_color=COLOR["surface"], font=(FONT_FAMILY, FONT_SIZE["button"], "bold")).pack(side="right")
+
+    def begin_search(self) -> None:
+        self._search_active = True
+        self.search_title.configure(text="Пошук логерів")
+        self.search_status.configure(text=f"Пошук триває · знайдено: {len(self._rows)}")
+        self.empty_label.configure(text="Пошук триває. Регістратори ще не знайдені.")
+
+    def stop_search(self) -> None:
+        self._search_active = False
+        self.search_title.configure(text="Пошук логерів")
+        self.search_status.configure(text=f"Пошук призупинено · знайдено: {len(self._rows)}")
+
+    def reset_configuration(self) -> None:
+        for row in self._rows.values():
+            row.destroy()
+        self._rows.clear()
+        self.empty_label.grid(row=0, column=0, columnspan=9, sticky="ew", pady=28)
+        self.search_status.configure(text="Пошук ще не розпочато")
+
+    def update_devices(self, devices: dict[str, LoggerDevice], label_for_device: Callable[[str], str], status_for_device: Callable[[str], str]) -> None:
+        for mac, device in devices.items():
+            row = self._rows.get(mac)
+            if row is None:
+                row = LoggerRow(self.list_frame, mac, self._update_count)
+                self._rows[mac] = row
+                row.grid(row=len(self._rows), column=0, columnspan=9, sticky="ew", pady=3)
+                if len(self._rows) == 1:
+                    self.empty_label.grid_remove()
+            row.update_device(device, label_for_device, status_for_device(mac))
+        self._update_count()
+
+    def _update_count(self) -> None:
+        state = "Пошук триває" if self._search_active else "Пошук призупинено"
+        self.search_status.configure(text=f"{state} · знайдено: {len(self._rows)}")
+        if not self._rows and self._search_active:
+            self.empty_label.configure(text="Пошук триває. Регістратори ще не знайдені.")
+
+    def show_validation_error(self, message: str) -> None:
+        self.error_label.configure(text=message)
+
+    def clear_validation_error(self) -> None:
+        self.error_label.configure(text="")
+
+    def get_selection(self) -> tuple[list[str], dict[str, dict[str, Any]]]:
+        selected = [mac for mac, row in self._rows.items() if row.selected.get()]
+        placements = {mac: self._rows[mac].placement() for mac in selected}
         return selected, placements
-

@@ -1,0 +1,52 @@
+{
+  "metadata": {
+    "cycle_id": "LYO-2026-000035",
+    "product": "mk",
+    "notes": "",
+    "started_by_user_id": "prototype-admin-0001",
+    "started_by_name": "Денис Дейнека",
+    "started_by_role": "ADMIN"
+  },
+  "started_at": "2026-11-27T10:16:08",
+  "series": [
+    {
+      "record_id": "1b574dd4a93549afa4f241f7f1abb361",
+      "cycle_id": "LYO-2026-000035",
+      "batch": "1111111/26",
+      "quantity": 1000
+    }
+  ],
+  "registrars": [
+    {
+      "mac": "f9:3c:25:d0:39:de",
+      "device_id": "TZ0125060163",
+      "label": "TZ0125060163",
+      "rssi": -80,
+      "voltage": 3.63,
+      "in_product": false,
+      "shelf": "3",
+      "note": ""
+    },
+    {
+      "mac": "c6:32:1d:6b:c7:86",
+      "device_id": "TZ0125050188",
+      "label": "TZ0125050188",
+      "rssi": -77,
+      "voltage": 3.62,
+      "in_product": false,
+      "shelf": "1",
+      "note": ""
+    },
+    {
+      "mac": "cb:74:ab:35:93:7e",
+      "device_id": "TZ0126010168",
+      "label": "TZ0126010168",
+      "rssi": -72,
+      "voltage": 3.6,
+      "in_product": false,
+      "shelf": "2",
+      "note": ""
+    }
+  ],
+  "records": []
+}

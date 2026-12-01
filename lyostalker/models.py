@@ -68,10 +68,16 @@ class CycleMetadata:
     cycle_id: str
     product: str
     notes: str = ""
+    started_by_user_id: str | None = None
+    started_by_name: str | None = None
+    started_by_role: str | None = None
 
     def to_dict(self) -> dict[str, str]:
         return {
             "cycle_id": self.cycle_id,
             "product": self.product,
             "notes": self.notes,
+            "started_by_user_id": self.started_by_user_id or "",
+            "started_by_name": self.started_by_name or "",
+            "started_by_role": self.started_by_role or "",
         }

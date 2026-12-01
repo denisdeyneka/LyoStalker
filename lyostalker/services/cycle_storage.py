@@ -43,8 +43,22 @@ class CycleStorage:
         self.cycles_dir.mkdir(exist_ok=True)
         cycle_id = cycle["metadata"]["cycle_id"]
         path = self.cycles_dir / f"cycle_{cycle_id}.json"
-        path.write_text(json.dumps(cycle, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path = path.with_suffix(".json.tmp")
+        try:
+            temporary_path.write_text(json.dumps(cycle, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary_path, path)
+        except OSError:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return path
+
+    def delete_cycle(self, cycle_id: str) -> None:
+        """Remove a cycle file created by a start attempt that did not commit."""
+        path = self.cycles_dir / f"cycle_{cycle_id}.json"
+        path.unlink(missing_ok=True)
 
     @staticmethod
     def export_csv(cycle: dict, path: str | Path) -> None:

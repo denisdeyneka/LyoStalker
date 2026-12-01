@@ -1,8 +1,6 @@
 """Application coordinator: owns state, service events and screen navigation."""
 
-import math
 import queue
-import time
 import csv
 import sqlite3
 import tkinter as tk
@@ -15,7 +13,6 @@ from lyostalker.auth import AuthenticatedUser
 from lyostalker.config import (
     BAUD_RATE,
     COM_PORT,
-    LOGGER_SCAN_SECONDS,
     MAX_HISTORY_RECORDS,
     OFFLINE_TIMEOUT_SECONDS,
     RECORD_INTERVAL_SECONDS,
@@ -31,6 +28,7 @@ from lyostalker.models import (
 )
 from lyostalker.screens.completed_cycle import CompletedCycleScreen, show_temperature_graph
 from lyostalker.screens.components import UserBadge
+from lyostalker.screens.cycle_review import CycleReviewScreen
 from lyostalker.screens.load_info import LoadInfoScreen
 from lyostalker.screens.logger_selection import LoggerSelectionScreen
 from lyostalker.screens.main_menu import MainMenuScreen
@@ -81,8 +79,9 @@ class LyoStalkerApp:
         self.measurement_active = False
         self.esp32_status = "Запуск"
         self.com_status = "Відключено"
-        self.scan_started = 0.0
         self.scan_after: str | None = None
+        self.logger_search_active = False
+        self.current_screen: tk.Misc | None = None
         self.update_after: str | None = None
         self.running = True
         self.authenticated_user: AuthenticatedUser | None = None
@@ -109,6 +108,9 @@ class LyoStalkerApp:
         )
         self.logger_screen = LoggerSelectionScreen(
             root, self.show_load_info, self.start_scan, self.confirm_selection
+        )
+        self.cycle_review_screen = CycleReviewScreen(
+            root, self.return_to_logger_selection, self.start_measurement
         )
         self.monitor_screen = MonitorScreen(
             root,
@@ -146,6 +148,7 @@ class LyoStalkerApp:
             self.main_menu_screen,
             self.load_info_screen,
             self.logger_screen,
+            self.cycle_review_screen,
             self.monitor_screen,
             self.completed_screen,
             self.account_screen,
@@ -190,6 +193,9 @@ class LyoStalkerApp:
         style.configure("Large.TButton", font=("Arial", 18, "bold"), padding=(30, 22))
 
     def show_screen(self, screen: tk.Misc) -> None:
+        if self.current_screen is self.logger_screen and screen is not self.logger_screen:
+            self.stop_logger_search()
+        self.current_screen = screen
         screen.tkraise()
         if self.authenticated_user is None or screen is self.welcome_screen:
             self.user_badge.place_forget()
@@ -691,40 +697,119 @@ class LyoStalkerApp:
             series=series_drafts,
             notes=values["notes"],
         )
-        self.start_scan()
+        self.start_scan(reset_configuration=True)
 
-    def start_scan(self) -> None:
+    def start_scan(self, reset_configuration: bool = False) -> None:
+        if self.scan_after is not None:
+            try:
+                self.root.after_cancel(self.scan_after)
+            except tk.TclError:
+                pass
+            self.scan_after = None
+        if reset_configuration:
+            self.devices.clear()
+            self._logger_states.clear()
+            self.selected_macs.clear()
+            self.logger_placements.clear()
+            self.logger_screen.reset_configuration()
+        self.logger_screen.clear_validation_error()
         self.serial_reader.start()
-        self.devices.clear()
-        self.scan_started = time.monotonic()
-        self.logger_screen.begin_scan(LOGGER_SCAN_SECONDS)
+        self.logger_search_active = True
+        self.logger_screen.begin_search()
         self.show_screen(self.logger_screen)
         self._scan_tick()
 
     def _scan_tick(self) -> None:
-        if not self.running:
-            return
-        self._process_messages()
-        elapsed = time.monotonic() - self.scan_started
-        remaining = max(0, LOGGER_SCAN_SECONDS - elapsed)
-        self.logger_screen.update_countdown(math.ceil(remaining))
-        if elapsed >= LOGGER_SCAN_SECONDS:
-            self.logger_screen.finish_scan(self.devices, self.sensor_label)
+        if not self.running or not self.logger_search_active or self.current_screen is not self.logger_screen:
             self.scan_after = None
             return
-        self.scan_after = self.root.after(200, self._scan_tick)
+        self.logger_screen.update_devices(self.devices, self.sensor_label, self._logger_status)
+        self.scan_after = self.root.after(500, self._scan_tick)
+
+    def stop_logger_search(self) -> None:
+        self.logger_search_active = False
+        if self.scan_after is not None:
+            try:
+                self.root.after_cancel(self.scan_after)
+            except tk.TclError:
+                pass
+            self.scan_after = None
+        if hasattr(self, "logger_screen"):
+            self.logger_screen.stop_search()
+
+    def return_to_logger_selection(self) -> None:
+        self.start_scan()
 
     def confirm_selection(self) -> None:
-        selected, placements = self.logger_screen.get_selection(set(self.devices))
+        if self.pending_load is None:
+            self.logger_screen.show_validation_error("Спочатку введіть відомості про завантаження.")
+            return
+        selected, placements = self.logger_screen.get_selection()
         if not selected:
-            messagebox.showwarning("Вибір логерів", "Оберіть хоча б один логер.")
+            self.logger_screen.show_validation_error("Оберіть щонайменше один регістратор.")
+            return
+        invalid = []
+        for mac in selected:
+            shelf = placements[mac]["shelf"]
+            if shelf not in {str(number) for number in range(1, 9)}:
+                invalid.append(self.sensor_label(mac))
+        if invalid:
+            self.logger_screen.show_validation_error(
+                "Для кожного обраного реєстратора вкажіть полицю від 1 до 8. Перевірте: " + ", ".join(invalid)
+            )
             return
         self.selected_macs = selected
         self.logger_placements = placements
-        self.start_measurement()
+        self.stop_logger_search()
+        self.cycle_review_screen.set_configuration(self.pending_load, self._review_logger_rows())
+        self.show_screen(self.cycle_review_screen)
+        self._refresh_review_logger_statuses()
+
+    def _review_logger_rows(self) -> list[dict]:
+        return [
+            {
+                "mac": mac,
+                "serial": self.sensor_label(mac),
+                "shelf": self.logger_placements[mac]["shelf"],
+                "in_product": self.logger_placements[mac]["in_product"],
+                "status": self._logger_status(mac),
+            }
+            for mac in self.selected_macs
+        ]
+
+    def _refresh_review_logger_statuses(self) -> None:
+        self.cycle_review_screen.update_device_statuses(
+            {mac: self._logger_status(mac) for mac in self.selected_macs}
+        )
 
     def start_measurement(self) -> None:
         if self.pending_load is None:
+            return
+        if not self.selected_macs:
+            self.cycle_review_screen.show_validation_error("Не обрано жодного реєстратора. Поверніться до вибору пристроїв.")
+            return
+        invalid_assignment = [
+            self.sensor_label(mac)
+            for mac in self.selected_macs
+            if mac not in self.logger_placements
+            or self.logger_placements[mac].get("shelf") not in {str(number) for number in range(1, 9)}
+        ]
+        if invalid_assignment:
+            self.cycle_review_screen.show_validation_error(
+                "Потрібно вказати полицю від 1 до 8 для реєстраторів: " + ", ".join(invalid_assignment)
+            )
+            return
+        unavailable = [
+            self.sensor_label(mac)
+            for mac in self.selected_macs
+            if mac not in self.devices or self._logger_status(mac) != "У мережі"
+        ]
+        if unavailable:
+            self._refresh_review_logger_statuses()
+            self.cycle_review_screen.show_validation_error(
+                "Немає зв’язку з обраними реєстраторами: " + ", ".join(unavailable)
+                + ". Перевірте пристрої або поверніться до їх вибору."
+            )
             return
         if not self._ensure_journal_healthy():
             return
@@ -745,6 +830,9 @@ class LyoStalkerApp:
             cycle_id=cycle_id,
             product=self.pending_load.product,
             notes=self.pending_load.notes,
+            started_by_user_id=self.authenticated_user.user_id if self.authenticated_user else None,
+            started_by_name=self.authenticated_user.display_name if self.authenticated_user else None,
+            started_by_role=self.authenticated_user.role if self.authenticated_user else None,
         )
         series_records = [
             CycleSeries(
@@ -792,6 +880,10 @@ class LyoStalkerApp:
                 strict=True,
             )
         except (AuditIntegrityError, sqlite3.Error, OSError) as error:
+            try:
+                self.storage.delete_cycle(cycle_id)
+            except OSError as cleanup_error:
+                self.technical_log.error("Failed to remove cycle file after rejected start", cleanup_error)
             messagebox.showerror("Аудиторський слід", f"Цикл збережено, але подію запуску не вдалося зареєструвати. Перевірте журнал: {error}")
             return
 
@@ -818,6 +910,7 @@ class LyoStalkerApp:
         return [
             {
                 "mac": mac,
+                "device_id": self.devices.get(mac, LoggerDevice(mac)).device_id,
                 "label": self.sensor_label(mac),
                 "rssi": self.devices.get(mac, LoggerDevice(mac)).rssi,
                 "voltage": self.devices.get(mac, LoggerDevice(mac)).voltage,
@@ -1061,6 +1154,10 @@ class LyoStalkerApp:
         if not self.running:
             return
         self._process_messages()
+        if self.logger_search_active and self.current_screen is self.logger_screen:
+            self.logger_screen.update_devices(self.devices, self.sensor_label, self._logger_status)
+        elif self.current_screen is self.cycle_review_screen and self.selected_macs:
+            self._refresh_review_logger_statuses()
         if self.measurement_active:
             self._check_record_interval()
             self._render_monitor()
@@ -1109,10 +1206,13 @@ class LyoStalkerApp:
             device = self.devices.get(mac, LoggerDevice(mac))
             rssi = "—" if device.rssi is None else f"RSSI: {device.rssi} dBm"
             voltage = "—" if device.voltage is None else f"Батарея: {device.voltage:.2f} V"
+            serial_label = self.sensor_label(mac)
+            if not device.device_id:
+                serial_label = f"{serial_label}\nMAC: {mac}"
             placement = self.logger_placements.get(mac, {})
             in_product = "У продукті" if placement.get("in_product") else "Не в продукті"
             status = self._logger_status(mac)
-            header_texts[mac] = "\n".join([self.sensor_label(mac), rssi, voltage, in_product, status])
+            header_texts[mac] = "\n".join([serial_label, rssi, voltage, in_product, status])
 
         now = datetime.now()
         live_values = [now.strftime("%d.%m.%Y"), now.strftime("%H:%M:%S")]
@@ -1157,7 +1257,7 @@ class LyoStalkerApp:
         device = self.devices.get(mac)
         if device is not None and device.device_id:
             return device.device_id
-        return mac[-8:].upper()
+        return "Серійний номер не визначено"
 
     def close(self) -> None:
         if self.measurement_active:

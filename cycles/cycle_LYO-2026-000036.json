@@ -1,0 +1,86 @@
+{
+  "metadata": {
+    "cycle_id": "LYO-2026-000036",
+    "product": "Каріпаїн плюс",
+    "notes": "",
+    "started_by_user_id": "prototype-admin-0001",
+    "started_by_name": "Денис Дейнека",
+    "started_by_role": "ADMIN"
+  },
+  "started_at": "2026-11-27T15:11:29",
+  "finished_at": "2026-11-27T15:12:17",
+  "series": [
+    {
+      "record_id": "0bdd45574c934f69bb050d1900ccbda7",
+      "cycle_id": "LYO-2026-000036",
+      "batch": "508002/26",
+      "quantity": 3600
+    }
+  ],
+  "registrars": [
+    {
+      "mac": "cb:74:ab:35:93:7e",
+      "device_id": "TZ0126010168",
+      "label": "TZ0126010168",
+      "rssi": -71,
+      "voltage": 3.52,
+      "in_product": false,
+      "shelf": "4",
+      "note": ""
+    },
+    {
+      "mac": "de:2d:2e:01:40:7d",
+      "device_id": "TZ0125060165",
+      "label": "TZ0125060165",
+      "rssi": -71,
+      "voltage": 3.6,
+      "in_product": false,
+      "shelf": "8",
+      "note": ""
+    }
+  ],
+  "records": [
+    {
+      "time": "2026-11-27T15:11:20",
+      "values": {
+        "cb:74:ab:35:93:7e": 19.4,
+        "de:2d:2e:01:40:7d": 13.3
+      }
+    },
+    {
+      "time": "2026-11-27T15:11:30",
+      "values": {
+        "cb:74:ab:35:93:7e": 19.4,
+        "de:2d:2e:01:40:7d": 13.3
+      }
+    },
+    {
+      "time": "2026-11-27T15:11:40",
+      "values": {
+        "cb:74:ab:35:93:7e": 19.4,
+        "de:2d:2e:01:40:7d": 13.3
+      }
+    },
+    {
+      "time": "2026-11-27T15:11:50",
+      "values": {
+        "cb:74:ab:35:93:7e": 19.4,
+        "de:2d:2e:01:40:7d": 13.3
+      }
+    },
+    {
+      "time": "2026-11-27T15:12:00",
+      "values": {
+        "cb:74:ab:35:93:7e": 19.4,
+        "de:2d:2e:01:40:7d": 13.3
+      }
+    },
+    {
+      "time": "2026-11-27T15:12:10",
+      "values": {
+        "cb:74:ab:35:93:7e": 19.4,
+        "de:2d:2e:01:40:7d": 13.3
+      }
+    }
+  ]
+}
