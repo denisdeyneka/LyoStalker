@@ -1,0 +1,91 @@
+{
+  "metadata": {
+    "cycle_id": "LYO-2026-000033",
+    "product": "ascas",
+    "notes": "qwdqwdqwdq",
+    "started_by_user_id": "prototype-admin-0001",
+    "started_by_name": "Денис Дейнека",
+    "started_by_role": "ADMIN"
+  },
+  "started_at": "2026-11-27T09:56:55",
+  "finished_at": "2026-11-27T09:57:18",
+  "series": [
+    {
+      "record_id": "f22b886d55044a0cacf9e140063d27bc",
+      "cycle_id": "LYO-2026-000033",
+      "batch": "aca",
+      "quantity": 12
+    }
+  ],
+  "registrars": [
+    {
+      "mac": "c6:32:1d:6b:c7:86",
+      "device_id": "TZ0125050188",
+      "label": "TZ0125050188",
+      "rssi": -77,
+      "voltage": 3.65,
+      "in_product": false,
+      "shelf": "1",
+      "note": ""
+    },
+    {
+      "mac": "de:2d:2e:01:40:7d",
+      "device_id": "TZ0125060165",
+      "label": "TZ0125060165",
+      "rssi": -81,
+      "voltage": 3.64,
+      "in_product": true,
+      "shelf": "2",
+      "note": ""
+    },
+    {
+      "mac": "f9:3c:25:d0:39:de",
+      "device_id": "TZ0125060163",
+      "label": "TZ0125060163",
+      "rssi": -84,
+      "voltage": 3.65,
+      "in_product": true,
+      "shelf": "3",
+      "note": ""
+    },
+    {
+      "mac": "cb:74:ab:35:93:7e",
+      "device_id": "TZ0126010168",
+      "label": "TZ0126010168",
+      "rssi": -87,
+      "voltage": 3.62,
+      "in_product": false,
+      "shelf": "4",
+      "note": ""
+    }
+  ],
+  "records": [
+    {
+      "time": "2026-11-27T09:56:50",
+      "values": {
+        "c6:32:1d:6b:c7:86": 16.1,
+        "de:2d:2e:01:40:7d": 16.6,
+        "f9:3c:25:d0:39:de": 17.0,
+        "cb:74:ab:35:93:7e": 16.5
+      }
+    },
+    {
+      "time": "2026-11-27T09:57:00",
+      "values": {
+        "c6:32:1d:6b:c7:86": 16.1,
+        "de:2d:2e:01:40:7d": 16.6,
+        "f9:3c:25:d0:39:de": 17.0,
+        "cb:74:ab:35:93:7e": 16.5
+      }
+    },
+    {
+      "time": "2026-11-27T09:57:10",
+      "values": {
+        "c6:32:1d:6b:c7:86": 16.1,
+        "de:2d:2e:01:40:7d": 16.6,
+        "f9:3c:25:d0:39:de": 17.0,
+        "cb:74:ab:35:93:7e": 16.5
+      }
+    }
+  ]
+}

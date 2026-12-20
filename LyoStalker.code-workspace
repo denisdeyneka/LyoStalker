@@ -1,0 +1,16 @@
+{
+  "folders": [
+	{
+		"path": "."
+	},
+	{
+		"name": "LyoStalker_Receiver",
+		"path": "ESP32_Receiver/LyoStalker_Receiver"
+	},
+	{
+		"name": "PCG750_Bridge",
+		"path": "C:/Users/DDell/Documents/PlatformIO/Projects/PCG750_Bridge"
+	}
+],
+  "settings": {}
+}

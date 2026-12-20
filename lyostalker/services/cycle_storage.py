@@ -43,20 +43,42 @@ class CycleStorage:
         self.cycles_dir.mkdir(exist_ok=True)
         cycle_id = cycle["metadata"]["cycle_id"]
         path = self.cycles_dir / f"cycle_{cycle_id}.json"
-        path.write_text(json.dumps(cycle, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary_path = path.with_suffix(".json.tmp")
+        try:
+            temporary_path.write_text(json.dumps(cycle, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temporary_path, path)
+        except OSError:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         return path
+
+    def delete_cycle(self, cycle_id: str) -> None:
+        """Remove a cycle file created by a start attempt that did not commit."""
+        path = self.cycles_dir / f"cycle_{cycle_id}.json"
+        path.unlink(missing_ok=True)
 
     @staticmethod
     def export_csv(cycle: dict, path: str | Path) -> None:
         with open(path, "w", newline="", encoding="utf-8-sig") as output:
             writer = csv.writer(output, delimiter=";")
             registrars = cycle["registrars"]
-            writer.writerow(["Дата", "Час"] + [logger["label"] for logger in registrars])
+            pressure_sensors = cycle.get("pressure_sensors", [])
+            writer.writerow(
+                ["Дата", "Час"]
+                + [logger["label"] for logger in registrars]
+                + [f"Тиск · {sensor.get('label') or 'PCG-750'} · № {sensor['serial_number']} (mbar)" for sensor in pressure_sensors]
+            )
             for record in cycle["records"]:
                 timestamp = datetime.fromisoformat(record["time"])
+                temperatures = record.get("values", {})
+                pressures = record.get("pressures", {})
                 writer.writerow(
                     [timestamp.strftime("%d.%m.%Y"), timestamp.strftime("%H:%M:%S")]
-                    + [record["values"].get(logger["mac"], "") for logger in registrars]
+                    + [temperatures.get(logger["mac"], "") for logger in registrars]
+                    + [pressures.get(sensor["serial_number"], "") for sensor in pressure_sensors]
                 )
 
     def open_html_report(self, cycle: dict, summary: list[tuple[str, str]]) -> Path:

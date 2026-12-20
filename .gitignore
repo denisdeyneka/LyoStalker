@@ -12,8 +12,16 @@ __pycache__/
 
 # PlatformIO build files
 .pio/
+.pio-core/
+.pio-cache/
+.pio-global-lib/
 
 # Temporary files
 *.tmp
 *.log
 .lyostalker_cycle_counter.json
+users.json
+audit_log.jsonl
+audit_log.sqlite3*
+audit_log.head
+lyostalker.log*

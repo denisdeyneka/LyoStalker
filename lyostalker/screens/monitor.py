@@ -5,9 +5,11 @@ from tkinter import ttk
 from pathlib import Path
 
 from lyostalker.config import APP_VERSION
+from lyostalker.ui_theme import ELEMENT
 
 
 ADD_COLUMN = "add_logger"
+PRESSURE_PREFIX = "pressure:"
 
 
 class MonitorScreen(ttk.Frame):
@@ -30,7 +32,8 @@ class MonitorScreen(ttk.Frame):
         super().__init__(parent)
         self.on_add_logger = on_add_logger
         self.selected_macs: list[str] = []
-        self.header_labels: dict[str, ttk.Widget] = {}
+        self.selected_pressure_ids: list[str] = []
+        self.header_labels: dict[str, ttk.Label | ttk.Button] = {}
         self.header_columns: tuple[str, ...] = ()
         self.header_widths: dict[str, int] = {}
 
@@ -113,7 +116,14 @@ class MonitorScreen(ttk.Frame):
                 foreground="#1765B3",
             )
         self.top_frame.columnconfigure(1, weight=1)
+        self.top_frame.columnconfigure(2, minsize=ELEMENT["user_badge_width"] + 24)
         logo.grid(row=0, column=0, sticky="w", padx=(0, 25))
+        self.version_label = ttk.Label(
+            self.top_frame,
+            text=f"LyoStalker v{APP_VERSION}",
+            font=("Arial", 11, "bold"),
+        )
+        self.version_label.grid(row=1, column=2, sticky="e", padx=(0, 10), pady=(4, 0))
         self.cycle_info_label = ttk.Label(
             self.top_frame,
             text="ID циклу: —\nПрепарат: —\nПочаток: —",
@@ -121,25 +131,35 @@ class MonitorScreen(ttk.Frame):
             justify="center",
             anchor="center",
         )
-        self.cycle_info_label.grid(row=0, column=1, sticky="ew")
-        ttk.Label(
-            self.top_frame,
-            text=f"LyoStalker v{APP_VERSION}",
-            font=("Arial", 12, "bold"),
-        ).grid(row=0, column=2, sticky="e", padx=(20, 0))
+        self.cycle_info_label.grid(row=0, column=1, rowspan=2, sticky="ew")
 
-    def set_cycle(self, metadata: dict[str, str], started_at) -> None:
+    def set_cycle(
+        self,
+        metadata: dict[str, str],
+        started_at,
+        series: list[dict[str, str | int]] | None = None,
+    ) -> None:
+        if series:
+            if len(series) == 1:
+                series_text = f"Серія: {series[0]['batch']}"
+            else:
+                series_text = f"Серій у завантаженні: {len(series)}"
+        elif metadata.get("batch"):
+            series_text = f"Серія: {metadata['batch']}"
+        else:
+            series_text = "Серій: —"
         self.cycle_info_label.configure(
             text=(
                 f"ID циклу: {metadata['cycle_id']}\n"
-                f"Препарат: {metadata['product']} · Серія: {metadata['batch']}\n"
+                f"Препарат: {metadata['product']} · {series_text}\n"
                 f"Початок: {started_at:%d.%m.%Y %H:%M:%S}"
             )
         )
 
-    def set_selected_loggers(self, selected_macs: list[str]) -> None:
+    def set_selected_loggers(self, selected_macs: list[str], selected_pressure_ids: list[str] | None = None) -> None:
         self.selected_macs = list(selected_macs)
-        columns = ["date", "time"] + self.selected_macs + [ADD_COLUMN]
+        self.selected_pressure_ids = list(selected_pressure_ids or [])
+        columns = ["date", "time"] + self.selected_macs + [ADD_COLUMN] + [PRESSURE_PREFIX + serial for serial in self.selected_pressure_ids]
         self.tree_history["columns"] = columns
         self.tree_live["columns"] = columns
         self._configure_columns(columns)
@@ -151,6 +171,7 @@ class MonitorScreen(ttk.Frame):
     def _configure_columns(self, columns: list[str]) -> None:
         widths = {"date": self.DATE_WIDTH, "time": self.TIME_WIDTH, ADD_COLUMN: self.ADD_WIDTH}
         widths.update({mac: self.LOGGER_WIDTH for mac in self.selected_macs})
+        widths.update({PRESSURE_PREFIX + serial: self.LOGGER_WIDTH for serial in self.selected_pressure_ids})
         self.header_widths = widths
         for tree in (self.tree_history, self.tree_live):
             for column in columns:
@@ -208,6 +229,10 @@ class MonitorScreen(ttk.Frame):
                 for mac in self.selected_macs
             )
             values.append("")
+            values.extend(
+                "" if record.pressures.get(serial) is None else f"{record.pressures[serial]:.4f} mbar"
+                for serial in self.selected_pressure_ids
+            )
             self.tree_history.insert(
                 "", "end", values=values,
                 tags=("row_odd" if row_index % 2 else "row_even",),
@@ -227,7 +252,9 @@ class MonitorScreen(ttk.Frame):
         self.tree_live.xview(*args)
         self.header_canvas.xview(*args)
 
-    def update_scrollbar(self, first: str, last: str) -> None:
-        self.scrollbar_x.set(first, last)
-        self.header_canvas.xview_moveto(first)
+    def update_scrollbar(self, first: float, last: float) -> None:
+        first_fraction = float(first)
+        last_fraction = float(last)
+        self.scrollbar_x.set(str(first_fraction), str(last_fraction))
+        self.header_canvas.xview_moveto(first_fraction)
 
