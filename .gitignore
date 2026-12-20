@@ -31,3 +31,25 @@ connection_settings.json
 *.sqlite3
 *.sqlite3-wal
 *.sqlite3-shm
+
+# Local runtime settings and backup state
+/logging_settings.json
+/output_settings.json
+/daily_backup.json
+
+# Generated cycle records, reports, exports and backups
+/cycles/
+/reports/
+/exports/
+/backups/
+
+# SQLite auxiliary files and generated exports
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
+*.csv
+
+# Local operating system files
+Thumbs.db
+Desktop.ini
+.DS_Store
