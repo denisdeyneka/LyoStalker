@@ -1179,14 +1179,18 @@ class LyoStalkerApp:
             return
         if message_type == "pressure_probe":
             if message.get("reading_ok") is True:
+                raw_pressure = message.get("pressure_mbar")
+                if not isinstance(raw_pressure, (int, float, str)):
+                    self.pressure_discovery_hint = "PCG-750 відповів на PID 221, але значення тиску некоректне."
+                    return
                 try:
-                    pressure = float(message.get("pressure_mbar"))
+                    pressure = float(raw_pressure)
                     response_bytes = int(message.get("response_bytes", 0))
                     self.pressure_discovery_hint = (
                         f"PCG-750: PID 221 відповів · {pressure:.6f} mbar · RX: {response_bytes} байт. "
                         "Серійний номер поки не отримано."
                     )
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     self.pressure_discovery_hint = "PCG-750 відповів на PID 221, але значення тиску некоректне."
             else:
                 try:
@@ -1331,10 +1335,12 @@ class LyoStalkerApp:
         device.last_attempt_at = now
         reading_ok = message.get("reading_ok") is True
         raw_value = message.get("pressure_mbar")
-        try:
-            pressure = float(raw_value)
-        except (TypeError, ValueError):
-            pressure = math.nan
+        pressure = math.nan
+        if isinstance(raw_value, (int, float, str)):
+            try:
+                pressure = float(raw_value)
+            except (ValueError, OverflowError):
+                pass
         if reading_ok and math.isfinite(pressure):
             device.pressure_mbar = pressure
             device.last_response_at = now
