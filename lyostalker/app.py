@@ -32,6 +32,7 @@ from lyostalker.models import (
 )
 from lyostalker.screens.completed_cycle import CompletedCycleScreen, show_temperature_graph
 from lyostalker.services.output_tasks import backup_database
+from lyostalker.screens.backups import BackupScreen
 from lyostalker.screens.cycle_archive import CycleArchiveScreen
 from lyostalker.screens.components import UserBadge
 from lyostalker.screens.cycle_review import CycleReviewScreen
@@ -144,6 +145,7 @@ class LyoStalkerApp:
             on_account_management=self.open_account_management,
             on_continue_monitoring=self.return_to_monitoring,
             on_logout=self.logout,
+            on_backups=self.open_backups,
         )
         self.load_info_screen = LoadInfoScreen(
             root,
@@ -192,6 +194,7 @@ class LyoStalkerApp:
         )
         from lyostalker.screens.settings import SettingsScreen
         self.settings_screen = SettingsScreen(root, self.show_main_menu, self.save_settings)
+        self.backup_screen = BackupScreen(root, self.show_main_menu, self.create_manual_backup)
 
         self.screens = [
             self.welcome_screen,
@@ -205,6 +208,7 @@ class LyoStalkerApp:
             self.account_screen,
             self.audit_screen,
             self.settings_screen,
+            self.backup_screen,
         ]
         for screen in self.screens:
             screen.place(x=0, y=0, relwidth=1, relheight=1)
@@ -445,6 +449,54 @@ class LyoStalkerApp:
             return
         self._record_event(category="REPORT", event_type="cycle_report_succeeded",
                            description="Сформовано звіт архівного циклу.", object_type="cycle", object_id=cycle_id)
+
+    def open_backups(self) -> None:
+        if not self._is_admin():
+            return
+        self.show_screen(self.backup_screen)
+        self._refresh_backup_status()
+
+    def _refresh_backup_status(self) -> None:
+        folder = Path(self.output_paths["backups"])
+        try:
+            files = sorted(folder.glob("history_*.sqlite3"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not files:
+                self.backup_screen.update_status({}, "Резервних копій ще немає.")
+                return
+            latest = files[0]
+            stat = latest.stat()
+            self.backup_screen.update_status({
+                "date": datetime.fromtimestamp(stat.st_mtime).strftime("%d.%m.%Y %H:%M:%S"),
+                "path": str(latest), "size": f"{stat.st_size / 1048576:.2f} MB",
+                "status": "Створена з перевіркою" if latest == getattr(self, "_verified_backup", None)
+                          else "Файл знайдено · повторна перевірка не виконана",
+            })
+        except OSError as error:
+            self.backup_screen.update_status({}, str(error))
+
+    def create_manual_backup(self) -> None:
+        import threading
+        if not self._is_admin() or getattr(self, "_backup_busy", False):
+            return
+        self._backup_busy = True
+        self.backup_screen.update_status({}, "Створення резервної копії…", busy=True)
+        source = self.storage.directory / "history.sqlite3"
+        destination = Path(self.output_paths["backups"])
+        def run():
+            try:
+                result, error = backup_database(source, destination), None
+            except (OSError, sqlite3.Error) as exc:
+                result, error = None, str(exc)
+            self.root.after(0, lambda: self._finish_manual_backup(result, error))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _finish_manual_backup(self, result, error) -> None:
+        self._backup_busy = False
+        if result:
+            self._verified_backup = result
+        self._refresh_backup_status()
+        self.backup_screen.create.configure(state="normal")
+        self.backup_screen.message.configure(text=f"Помилка: {error}" if error else "Резервну копію створено.")
 
     def open_settings(self) -> None:
         if not self._is_admin():

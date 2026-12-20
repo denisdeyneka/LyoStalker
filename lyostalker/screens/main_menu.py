@@ -144,6 +144,7 @@ class MainMenuScreen(ctk.CTkFrame):
         on_account_management: Callable[[], None],
         on_continue_monitoring: Callable[[], None],
         on_logout: Callable[[], None],
+        on_backups: Callable[[], None],
     ) -> None:
         super().__init__(parent, fg_color=COLOR["background"], corner_radius=0)
         self._on_continue_monitoring = on_continue_monitoring
@@ -226,6 +227,8 @@ class MainMenuScreen(ctk.CTkFrame):
                 description="Користувачі, ролі та скидання паролів.",
                 command=on_account_management,
             ),
+            MenuTile(self.tile_area, icon="▣", title="Резервне копіювання",
+                     description="Стан резервних копій та ручне копіювання.", command=on_backups),
         ]
         for index, tile in enumerate(self.tiles):
             self._place_tile(tile, index)

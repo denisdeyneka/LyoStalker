@@ -173,6 +173,8 @@ class AuditLog:
             )
             seq = cursor.lastrowid
         try:
+            if seq is None:
+                raise ValueError("Значение отсутствует")
             self._write_head_checkpoint(seq, event_hash)
         except OSError as error:
             self._integrity_ok = False
