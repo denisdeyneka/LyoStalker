@@ -41,6 +41,7 @@ from lyostalker.screens.account_management import AccountManagementScreen
 from lyostalker.screens.audit_trail import AuditTrailScreen
 from lyostalker.services.ble_protocol import decode_packet
 from lyostalker.services.cycle_storage import CycleStorage
+from lyostalker.services.history_store import HistoryStore
 from lyostalker.services.audit_export import write_csv as write_audit_csv, write_pdf as write_audit_pdf
 from lyostalker.services.audit_log import AuditAccessError, AuditIntegrityError, AuditLog
 from lyostalker.services.serial_reader import SerialReader
@@ -54,7 +55,15 @@ class LyoStalkerApp:
         self.root = root
         self.project_dir = project_dir
         apply_ui_theme()
-        self.storage = CycleStorage(project_dir)
+        self.storage_settings = project_dir / "storage_location.json"
+        directory = project_dir / "data"
+        if self.storage_settings.exists():
+            import json
+            directory = Path(json.loads(self.storage_settings.read_text(encoding="utf-8"))["directory"])
+        self.storage = HistoryStore(directory)
+        self.export_service = CycleStorage(project_dir)
+        for path in (project_dir / "cycles").glob("cycle_*.json"):
+            self.storage.import_json(path)
         self.account_service = UserAccountService(project_dir)
         self.technical_log = TechnicalLog(project_dir)
         self.audit_log = AuditLog(project_dir)
@@ -90,7 +99,7 @@ class LyoStalkerApp:
         self.update_after: str | None = None
         self.running = True
         self.authenticated_user: AuthenticatedUser | None = None
-        self.recovery_cycle_available = False
+        self.recovery_cycle_available = bool(self.storage.active_cycles())
         self._logger_states: dict[str, str] = {}
         self._pressure_states: dict[str, str] = {}
         self.pressure_discovery_hint = "Очікується відповідь PCG-750 через RS-232."
@@ -315,7 +324,9 @@ class LyoStalkerApp:
             description="Успішний вхід користувача.",
             object_type="user_account", object_id=user.user_id, actor=user,
         )
-        if user.role == "ADMIN" or show_menu_after_password_setup:
+        if self.recovery_cycle_available and user.role in {"ADMIN", "OPERATOR"}:
+            self.continue_monitoring()
+        elif user.role == "ADMIN" or show_menu_after_password_setup:
             self.show_main_menu()
         else:
             self.prepare_new_cycle()
@@ -330,10 +341,48 @@ class LyoStalkerApp:
         self._show_unavailable_section("Вакуум-тест — в розробці")
 
     def open_cycle_archive(self) -> None:
-        self._show_unavailable_section("Архів циклів")
+        from lyostalker.screens.history import HistoryWindow
+        HistoryWindow(self.root, self.storage)
 
     def open_settings(self) -> None:
-        self._show_unavailable_section("Налаштування")
+        if not self._is_admin():
+            return
+        from lyostalker.screens.history import StorageSettings
+        StorageSettings(self.root, self.storage.directory, self.move_storage)
+
+    def move_storage(self, directory: Path) -> None:
+        import json
+        if not self._is_admin() or self.measurement_active or self.storage.active_cycles():
+            raise PermissionError("Перенесення доступне ADMIN за відсутності активного циклу.")
+        old = self.storage.directory.resolve()
+        directory = directory.resolve()
+        if directory == old:
+            return
+        target = directory / "history.sqlite3"
+        if target.exists():
+            raise FileExistsError("У папці вже є база history.sqlite3.")
+        import shutil
+        directory.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(directory).free < (old / "history.sqlite3").stat().st_size * 2 + 1048576:
+            raise OSError("Недостатньо вільного місця.")
+        candidate = HistoryStore(directory)
+        try:
+            self.storage.db.backup(candidate.db)
+            if candidate.db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise OSError("Помилка перевірки бази.")
+            for table in ("cycles", "samples", "gaps"):
+                query = f"SELECT count(*) FROM {table}"
+                if self.storage.db.execute(query).fetchone() != candidate.db.execute(query).fetchone():
+                    raise OSError("Неповне перенесення.")
+            import os
+            temp = self.storage_settings.with_suffix(".tmp")
+            temp.write_text(json.dumps({"directory": str(directory)}), encoding="utf-8")
+            os.replace(temp, self.storage_settings)
+        except Exception:
+            candidate.close()
+            raise
+        self.storage.close()
+        self.storage = candidate
 
     def open_audit_trail(self) -> None:
         if not self._is_admin():
@@ -636,12 +685,37 @@ class LyoStalkerApp:
         return True
 
     def continue_monitoring(self) -> None:
-        self._show_unavailable_section("Відновлення незавершеного циклу")
+        active = self.storage.active_cycles()
+        if not active:
+            return
+        data = self.storage.details(active[0])
+        meta = data["metadata"]
+        self.metadata = CycleMetadata(**{k: meta[k] for k in CycleMetadata.__dataclass_fields__ if k in meta})
+        self.started_at = datetime.fromisoformat(data["started_at"])
+        self.series_records = data.get("series", [])
+        self.selected_macs = [r["mac"] for r in data.get("registrars", [])]
+        self.logger_placements = {r["mac"]: r for r in data.get("registrars", [])}
+        self.selected_pressure_ids = [r["serial_number"] for r in data.get("pressure_sensors", [])]
+        self.history.clear()
+        self._interval_temperature_values.clear()
+        self._interval_pressure_values.clear()
+        now = datetime.now()
+        self.storage.resume(active[0], now.isoformat(timespec="seconds"))
+        self._next_record_at = now + timedelta(seconds=RECORD_INTERVAL_SECONDS)
+        self.measurement_active = True
+        self.serial_reader.start()
+        self.monitor_screen.set_selected_loggers(self.selected_macs, self.selected_pressure_ids)
+        self.monitor_screen.set_cycle(meta, self.started_at, self.series_records)
+        self.show_screen(self.monitor_screen)
 
     def show_load_info(self) -> None:
         self.show_screen(self.load_info_screen)
 
     def prepare_new_cycle(self) -> None:
+        if self.storage.active_cycles():
+            messagebox.showwarning("Цикл", "Спочатку продовжіть незавершений цикл.")
+            self.show_main_menu()
+            return
         self.pending_load = None
         self.load_info_screen.clear_validation_error()
         self.load_info_screen.set_cycle_id("Буде присвоєно під час запуску")
@@ -897,7 +971,7 @@ class LyoStalkerApp:
         }
         try:
             self.storage.save_cycle(cycle)
-        except OSError as error:
+        except (OSError, sqlite3.Error) as error:
             technical_ref = self.technical_log.error("Failed to save initial cycle record", error)
             self._record_event(
                 category="DATA", event_type="cycle_start_failed",
@@ -960,8 +1034,6 @@ class LyoStalkerApp:
                 "mac": mac,
                 "device_id": self.devices.get(mac, LoggerDevice(mac)).device_id,
                 "label": self.sensor_label(mac),
-                "rssi": self.devices.get(mac, LoggerDevice(mac)).rssi,
-                "voltage": self.devices.get(mac, LoggerDevice(mac)).voltage,
                 **self.logger_placements.get(mac, {}),
             }
             for mac in self.selected_macs
@@ -986,23 +1058,22 @@ class LyoStalkerApp:
             return
         self.finished_at = datetime.now()
         self.measurement_active = False
+        stored_records = self.storage.rows(self.metadata.cycle_id)
+        original = self.storage.details(self.metadata.cycle_id)
         cycle = {
             "metadata": self.metadata.to_dict(),
             "started_at": self.started_at.isoformat(timespec="seconds"),
             "finished_at": self.finished_at.isoformat(timespec="seconds"),
             "series": [series.copy() for series in self.series_records],
-            "registrars": self._cycle_registrars(),
-            "pressure_sensors": self._cycle_pressure_sensors(),
-            "records": [
-                {"time": record.time.isoformat(timespec="seconds"), "values": record.values.copy(), "pressures": record.pressures.copy()}
-                for record in self.history
-            ],
+            "registrars": original.get("registrars", []),
+            "pressure_sensors": original.get("pressure_sensors", []),
+            "records": stored_records,
         }
         self.completed_cycle = cycle
         save_error: OSError | None = None
         try:
             self.storage.save_cycle(cycle)
-        except OSError as error:
+        except (OSError, sqlite3.Error) as error:
             save_error = error
             technical_ref = self.technical_log.error("Failed to save completed cycle", error)
             self._record_event(
@@ -1013,6 +1084,7 @@ class LyoStalkerApp:
             )
             messagebox.showwarning("Збереження циклу", f"Не вдалося зберегти цикл автоматично: {error}")
         if save_error is None:
+            self.recovery_cycle_available = bool(self.storage.active_cycles())
             self._record_event(
                 category="CYCLE", event_type="cycle_completed",
                 description="Моніторинг циклу штатно завершено.",
@@ -1101,7 +1173,7 @@ class LyoStalkerApp:
             return
         cycle_id = self.completed_cycle["metadata"]["cycle_id"]
         try:
-            self.storage.export_csv(self.completed_cycle, path)
+            self.export_service.export_csv(self.completed_cycle, path)
         except (OSError, csv.Error) as error:
             technical_ref = self.technical_log.error("Sensor data export failed", error)
             self._record_event(
@@ -1127,7 +1199,7 @@ class LyoStalkerApp:
             return
         cycle_id = self.completed_cycle["metadata"]["cycle_id"]
         try:
-            report_path = self.storage.open_html_report(self.completed_cycle, self.cycle_summary_values())
+            report_path = self.export_service.open_html_report(self.completed_cycle, self.cycle_summary_values())
         except (OSError, ValueError) as error:
             technical_ref = self.technical_log.error("Cycle report generation failed", error)
             self._record_event(
@@ -1403,12 +1475,24 @@ class LyoStalkerApp:
             return
         while now >= self._next_record_at:
             self._create_snapshot(self._next_record_at)
+            if not self.measurement_active:
+                return
             self._next_record_at += timedelta(seconds=RECORD_INTERVAL_SECONDS)
 
     def _create_snapshot(self, record_time: datetime) -> None:
         values = {mac: self._interval_temperature_values.get(mac) for mac in self.selected_macs}
         pressures = {serial: self._interval_pressure_values.get(serial) for serial in self.selected_pressure_ids}
-        self.history.append(HistoryRecord(record_time, values, pressures))
+        record = HistoryRecord(record_time, values, pressures)
+        if self.metadata is None:
+            return
+        try:
+            self.storage.append(self.metadata.cycle_id, record)
+        except sqlite3.Error as error:
+            self.technical_log.error("Historical record write failed", error)
+            self.measurement_active = False
+            messagebox.showerror("Збереження", f"Запис призупинено через помилку SQLite: {error}")
+            return
+        self.history.append(record)
         self._interval_temperature_values.clear()
         self._interval_pressure_values.clear()
         while len(self.history) > MAX_HISTORY_RECORDS:
@@ -1489,8 +1573,8 @@ class LyoStalkerApp:
         if self.measurement_active:
             title = "Виконується моніторинг"
             prompt = (
-                "Зараз триває збір вимірювань. Якщо закрити програму, він буде перерваний, "
-                "а незавершений цикл може не зберегтися. Все одно закрити LyoStalker?"
+                "Збір вимірювань буде призупинено. Дані та активний цикл збережуться. "
+                "Після наступного входу моніторинг можна буде продовжити. Закрити LyoStalker?"
             )
         else:
             title = "Завершення роботи"
@@ -1518,5 +1602,6 @@ class LyoStalkerApp:
                 except tk.TclError:
                     pass
         self.technical_log.close()
+        self.storage.close()
         self.root.destroy()
 

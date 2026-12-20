@@ -31,6 +31,8 @@ class MonitorScreen(ttk.Frame):
     ) -> None:
         super().__init__(parent)
         self.on_add_logger = on_add_logger
+        self._rendered_records = 0
+        self._last_record = None
         self.selected_macs: list[str] = []
         self.selected_pressure_ids: list[str] = []
         self.header_labels: dict[str, ttk.Label | ttk.Button] = {}
@@ -157,6 +159,8 @@ class MonitorScreen(ttk.Frame):
         )
 
     def set_selected_loggers(self, selected_macs: list[str], selected_pressure_ids: list[str] | None = None) -> None:
+        self._rendered_records = 0
+        self._last_record = None
         self.selected_macs = list(selected_macs)
         self.selected_pressure_ids = list(selected_pressure_ids or [])
         columns = ["date", "time"] + self.selected_macs + [ADD_COLUMN] + [PRESSURE_PREFIX + serial for serial in self.selected_pressure_ids]
@@ -220,9 +224,14 @@ class MonitorScreen(ttk.Frame):
     ) -> None:
         for column, label in self.header_labels.items():
             label.configure(text=header_texts.get(column, ""))
-        for item in self.tree_history.get_children():
-            self.tree_history.delete(item)
-        for row_index, record in enumerate(history):
+        if self._rendered_records > len(history) or (
+            self._rendered_records and history[self._rendered_records - 1] is not self._last_record
+        ):
+            for item in self.tree_history.get_children():
+                self.tree_history.delete(item)
+            self._rendered_records = 0
+        for row_index in range(self._rendered_records, len(history)):
+            record = history[row_index]
             values = [record.time.strftime("%d.%m.%Y"), record.time.strftime("%H:%M:%S")]
             values.extend(
                 "" if record.values.get(mac) is None else f"{record.values[mac]:.1f} °C"
@@ -237,9 +246,12 @@ class MonitorScreen(ttk.Frame):
                 "", "end", values=values,
                 tags=("row_odd" if row_index % 2 else "row_even",),
             )
-        rows = self.tree_history.get_children()
-        if rows:
-            self.tree_history.see(rows[-1])
+        if len(history) != self._rendered_records:
+            rows = self.tree_history.get_children()
+            if rows:
+                self.tree_history.see(rows[-1])
+        self._rendered_records = len(history)
+        self._last_record = history[-1] if history else None
 
         for item in self.tree_live.get_children():
             self.tree_live.delete(item)

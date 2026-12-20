@@ -25,3 +25,8 @@ audit_log.jsonl
 audit_log.sqlite3*
 audit_log.head
 lyostalker.log*
+data/
+storage_location.json
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
