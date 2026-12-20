@@ -5,6 +5,8 @@ import tkinter as tk
 from collections.abc import Callable
 
 from lyostalker.ui_theme import COLOR, ELEMENT, FONT_FAMILY, FONT_SIZE
+from lyostalker.screens.measurement_columns import MeasurementHeader, column_width, configure_table_style
+from tkinter import ttk
 
 
 class MenuTile(ctk.CTkFrame):
@@ -237,12 +239,24 @@ class MainMenuScreen(ctk.CTkFrame):
         )
         self.live_card = ctk.CTkFrame(self, fg_color=COLOR["surface"], corner_radius=ELEMENT["corner_radius"],
                                       border_width=1, border_color=COLOR["border"])
-        self.live_text = ctk.CTkLabel(self.live_card, text="", text_color=COLOR["text"],
-                                      font=(FONT_FAMILY, FONT_SIZE["field"]), anchor="w", justify="left")
-        self.live_text.pack(side="left", fill="x", expand=True, padx=16, pady=10)
-        ctk.CTkButton(self.live_card, text="ДО МОНІТОРИНГУ", command=on_continue_monitoring,
+        configure_table_style(self)
+        live_bar = ctk.CTkFrame(self.live_card, fg_color="transparent")
+        live_bar.pack(fill="x", padx=16, pady=(8, 6))
+        self.live_text = ctk.CTkLabel(live_bar, text="", text_color=COLOR["primary"],
+                                      font=(FONT_FAMILY, FONT_SIZE["section"], "bold"), anchor="w")
+        self.live_text.pack(side="left", fill="x", expand=True)
+        ctk.CTkButton(live_bar, text="ДО МОНІТОРИНГУ", command=on_continue_monitoring,
                       fg_color=COLOR["primary"], hover_color=COLOR["primary_hover"],
-                      height=ELEMENT["button_height"]).pack(side="right", padx=16)
+                      height=ELEMENT["button_height"]).pack(side="right")
+        self.live_headers = MeasurementHeader(self.live_card)
+        self.live_headers.pack(fill="x", padx=16)
+        self.live_table = ttk.Treeview(self.live_card, show="headings", height=1, style="MeasurementLive.Treeview")
+        self.live_table.pack(fill="x", padx=16, pady=(0, 8))
+        self.live_table.configure(show="")
+        self._live_columns = ()
+        self.live_scroll = ttk.Scrollbar(self.live_card, orient="horizontal", command=self._scroll_live)
+        self.live_scroll.pack(fill="x", padx=16, pady=(0, 8))
+        self.live_table.configure(xscrollcommand=self._update_live_scroll)
         ctk.CTkButton(
             footer,
             text="←  Вийти",
@@ -267,12 +281,34 @@ class MainMenuScreen(ctk.CTkFrame):
             pady=8,
         )
 
-    def set_live_summary(self, summary: str | None) -> None:
+    def set_live_summary(self, summary: str | None, headers=None, values=None) -> None:
         if summary is None:
             self.live_card.pack_forget()
         else:
             self.live_text.configure(text=summary)
+            if headers is not None:
+                columns = tuple(headers)
+                if columns != self._live_columns:
+                    self.live_table.configure(columns=columns)
+                    for column in columns:
+                        self.live_table.column(column, width=column_width(column),
+                                               minwidth=column_width(column), stretch=False, anchor="center")
+                    self._live_columns = columns
+                self.live_headers.set_headers(headers)
+                rows = self.live_table.get_children()
+                if rows:
+                    self.live_table.item(rows[0], values=values or [])
+                else:
+                    self.live_table.insert("", "end", values=values or [])
             self.live_card.pack(side="bottom", fill="x", padx=ELEMENT["menu_outer_padding"], pady=(0, 10))
+
+    def _scroll_live(self, *args):
+        self.live_table.xview(*args)
+        self.live_headers.xview(*args)
+
+    def _update_live_scroll(self, first, last):
+        self.live_scroll.set(first, last)
+        self.live_headers.xview_moveto(float(first))
 
     def set_recovery_available(self, available: bool) -> None:
         """Show the recovery entry only when application state requests it."""

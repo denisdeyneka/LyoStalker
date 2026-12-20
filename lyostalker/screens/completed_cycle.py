@@ -2,44 +2,51 @@
 
 import tkinter as tk
 from tkinter import ttk, messagebox
+import customtkinter as ctk
+
+from lyostalker.ui_theme import COLOR, ELEMENT, FONT_FAMILY, FONT_SIZE
 
 
-class CompletedCycleScreen(ttk.Frame):
-    def __init__(self, parent: tk.Misc, on_report, on_export, on_new_cycle, on_graph) -> None:
-        super().__init__(parent)
-        self.center = ttk.Frame(self)
-        self.center.place(relx=0.5, rely=0.46, anchor="center")
-        self.content = ttk.Frame(self.center)
-        self.content.pack()
-
-        buttons = ttk.Frame(self)
-        buttons.place(relx=0.5, rely=0.88, anchor="center")
-        ttk.Button(buttons, text="Сформувати звіт", style="Action.TButton", command=on_report).pack(
-            side="left", padx=6
-        )
-        ttk.Button(buttons, text="Експорт даних датчиків", style="Action.TButton", command=on_export).pack(
-            side="left", padx=6
-        )
-        ttk.Button(buttons, text="Графіки", style="Action.TButton", command=on_graph).pack(
-            side="left", padx=6
-        )
-        ttk.Button(buttons, text="Нове вимірювання", style="Action.TButton", command=on_new_cycle).pack(
-            side="left", padx=6
-        )
+class CompletedCycleScreen(ctk.CTkFrame):
+    def __init__(self, parent: tk.Misc, on_report, on_export, on_new_cycle, on_graph, on_menu) -> None:
+        super().__init__(parent, fg_color=COLOR["background"], corner_radius=0)
+        self.card = ctk.CTkFrame(self, fg_color=COLOR["surface"], corner_radius=ELEMENT["corner_radius"],
+                                 border_width=1, border_color=COLOR["border"])
+        self.card.pack(fill="both", expand=True, padx=40, pady=(28, 12))
+        ctk.CTkLabel(self.card, text="ІНФОРМАЦІЯ ПРО ЗАВЕРШЕНИЙ ЦИКЛ",
+                     text_color=COLOR["primary"], font=(FONT_FAMILY, FONT_SIZE["load_title"], "bold")
+                     ).pack(pady=(20, 12))
+        self.content = ctk.CTkScrollableFrame(self.card, fg_color="transparent")
+        self.content.pack(fill="both", expand=True, padx=28, pady=(0, 16))
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.pack(fill="x", padx=40, pady=(0, 24))
+        for title, command in (("ГОЛОВНЕ МЕНЮ", on_menu), ("Сформувати звіт", on_report),
+                               ("Експорт даних", on_export), ("Графіки", on_graph),
+                               ("Нове вимірювання", on_new_cycle)):
+            ctk.CTkButton(buttons, text=title, command=command,
+                          fg_color=COLOR["primary"] if title == "ГОЛОВНЕ МЕНЮ" else COLOR["surface"],
+                          hover_color=COLOR["primary_hover"] if title == "ГОЛОВНЕ МЕНЮ" else COLOR["menu_hover"],
+                          text_color=COLOR["surface"] if title == "ГОЛОВНЕ МЕНЮ" else COLOR["primary"],
+                          border_width=1, border_color=COLOR["border"], corner_radius=ELEMENT["field_radius"],
+                          height=ELEMENT["field_height"], font=(FONT_FAMILY, FONT_SIZE["button"], "bold")
+                          ).pack(side="left", expand=True, fill="x", padx=4)
 
     def show_summary(self, summary: list[tuple[str, str]]) -> None:
         for widget in self.content.winfo_children():
             widget.destroy()
-        ttk.Label(
-            self.content,
-            text="ІНФОРМАЦІЯ ПРО ПРОЦЕС",
-            font=("Arial", 21, "bold"),
-        ).pack(pady=(0, 16))
-        for label, value in summary:
-            row = ttk.Frame(self.content)
-            row.pack(fill="x", pady=3)
-            ttk.Label(row, text=label, width=30, font=("Arial", 11, "bold")).pack(side="left")
-            ttk.Label(row, text=value, font=("Arial", 12)).pack(side="left", padx=12)
+        self.content.grid_columnconfigure(0, weight=1)
+        for index, (label, value) in enumerate(summary):
+            row = ctk.CTkFrame(self.content, fg_color=COLOR["icon_background"] if index % 2 else COLOR["surface"],
+                               corner_radius=ELEMENT["field_radius"])
+            row.grid(row=index, column=0, sticky="ew", pady=1)
+            row.grid_columnconfigure(0, minsize=300)
+            row.grid_columnconfigure(1, weight=1)
+            ctk.CTkLabel(row, text=label, anchor="w", text_color=COLOR["primary"],
+                         font=(FONT_FAMILY, FONT_SIZE["field"], "bold")
+                         ).grid(row=0, column=0, sticky="ew", padx=16, pady=5)
+            ctk.CTkLabel(row, text=value, anchor="w", text_color=COLOR["text"],
+                         font=(FONT_FAMILY, FONT_SIZE["field"])
+                         ).grid(row=0, column=1, sticky="ew", padx=16, pady=5)
 
 
 def show_temperature_graph(parent: tk.Misc, cycle: dict) -> None:

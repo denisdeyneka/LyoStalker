@@ -8,6 +8,8 @@ from datetime import datetime
 from pathlib import Path
 import webbrowser
 
+from lyostalker.services.csv_measurements import excel_measurement
+
 
 class CycleStorage:
     def __init__(self, project_dir: Path) -> None:
@@ -68,7 +70,7 @@ class CycleStorage:
             pressure_sensors = cycle.get("pressure_sensors", [])
             writer.writerow(
                 ["Дата", "Час"]
-                + [logger["label"] for logger in registrars]
+                + [f"Температура · {logger['label']} (°C)" for logger in registrars]
                 + [f"Тиск · {sensor.get('label') or 'PCG-750'} · № {sensor['serial_number']} (mbar)" for sensor in pressure_sensors]
             )
             for record in cycle["records"]:
@@ -77,8 +79,8 @@ class CycleStorage:
                 pressures = record.get("pressures", {})
                 writer.writerow(
                     [timestamp.strftime("%d.%m.%Y"), timestamp.strftime("%H:%M:%S")]
-                    + [temperatures.get(logger["mac"], "") for logger in registrars]
-                    + [pressures.get(sensor["serial_number"], "") for sensor in pressure_sensors]
+                    + [excel_measurement(temperatures.get(logger["mac"])) for logger in registrars]
+                    + [excel_measurement(pressures.get(sensor["serial_number"])) for sensor in pressure_sensors]
                 )
 
     def open_html_report(self, cycle: dict, summary: list[tuple[str, str]]) -> Path:
@@ -86,15 +88,17 @@ class CycleStorage:
             f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
             for label, value in summary
         )
+        title = "Проміжний звіт — моніторинг триває" if cycle.get("snapshot_at") else "Звіт про процес ліофілізації"
         report = (
             "<!doctype html><meta charset='utf-8'><title>LyoStalker — звіт</title>"
             "<style>body{font:16px Arial;max-width:760px;margin:40px auto;color:#222}"
             "h1{color:#1765b3}table{border-collapse:collapse;width:100%}"
             "th,td{padding:10px;border-bottom:1px solid #ddd;text-align:left}</style>"
-            "<h1>Звіт про процес ліофілізації</h1><table>" + rows + "</table>"
+            f"<h1>{title}</h1><table>" + rows + "</table>"
         )
         self.cycles_dir.mkdir(exist_ok=True)
-        path = self.cycles_dir / f"report_{cycle['metadata']['cycle_id']}.html"
+        suffix = f"_interim_{datetime.now():%Y%m%d_%H%M%S_%f}" if cycle.get("snapshot_at") else ""
+        path = self.cycles_dir / f"report_{cycle['metadata']['cycle_id']}{suffix}.html"
         path.write_text(report, encoding="utf-8")
         webbrowser.open(path.as_uri())
         return path

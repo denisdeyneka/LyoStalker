@@ -1,23 +1,26 @@
 """Main measurement screen and its temperature tables."""
 
 import tkinter as tk
+import customtkinter as ctk
 from tkinter import ttk
 from pathlib import Path
 
 from lyostalker.config import APP_VERSION
-from lyostalker.ui_theme import COLOR, ELEMENT
+from lyostalker.ui_theme import COLOR, ELEMENT, FONT_FAMILY, FONT_SIZE
+from lyostalker.screens.measurement_columns import (
+    DATE_WIDTH, TIME_WIDTH, CHANNEL_WIDTH, MeasurementHeader, configure_table_style,
+    temperature_text, pressure_text,
+)
 
 
-ADD_COLUMN = "add_logger"
 PRESSURE_PREFIX = "pressure:"
 
 
 class MonitorScreen(ttk.Frame):
-    DATE_WIDTH = 100
-    TIME_WIDTH = 100
-    LOGGER_WIDTH = 205
-    ADD_WIDTH = 190
-    HEADER_HEIGHT = 104
+    DATE_WIDTH = DATE_WIDTH
+    TIME_WIDTH = TIME_WIDTH
+    LOGGER_WIDTH = CHANNEL_WIDTH
+    HEADER_HEIGHT = 76
 
     def __init__(
         self,
@@ -31,7 +34,7 @@ class MonitorScreen(ttk.Frame):
         on_menu,
     ) -> None:
         super().__init__(parent)
-        self.on_add_logger = on_add_logger
+        configure_table_style(self)
         style = ttk.Style(self)
         style.configure("Monitor.TFrame", background=COLOR["background"])
         style.configure("Monitor.TLabel", background=COLOR["background"], foreground=COLOR["text"])
@@ -42,44 +45,40 @@ class MonitorScreen(ttk.Frame):
         self._last_record = None
         self.selected_macs: list[str] = []
         self.selected_pressure_ids: list[str] = []
-        self.header_labels: dict[str, ttk.Label | ttk.Button] = {}
-        self.header_columns: tuple[str, ...] = ()
         self.header_widths: dict[str, int] = {}
 
         self.top_frame = ttk.Frame(self, style="Monitor.TFrame")
         self.top_frame.pack(fill="x", padx=12, pady=(12, 10))
         self._create_header(project_dir)
 
-        self.history_frame = ttk.Frame(self)
+        self.history_frame = ttk.Frame(self, style="Monitor.TFrame")
         self.history_frame.pack(fill="both", expand=True, padx=10, pady=5)
 
         self.tree_history = ttk.Treeview(
             self.history_frame,
             columns=("date", "time"),
             show="",
+            style="Measurement.Treeview",
         )
         self.tree_history.tag_configure("row_even", background="#FFFFFF")
         self.tree_history.tag_configure("row_odd", background="#F2F3F5")
 
-        self.header_canvas = tk.Canvas(
-            self.history_frame,
-            height=self.HEADER_HEIGHT,
-            highlightthickness=0,
-            background=COLOR["surface"],
-        )
-        self.header_inner = ttk.Frame(self.header_canvas)
-        self.header_window = self.header_canvas.create_window((0, 0), window=self.header_inner, anchor="nw")
+        self.header_canvas = MeasurementHeader(self.history_frame)
         self.header_canvas.pack(fill="x", expand=False)
         self.tree_history.pack(fill="both", expand=True)
 
-        self.live_frame = ttk.LabelFrame(self, text="Поточні значення")
+        self.live_frame = ttk.Frame(self, style="Monitor.TFrame")
         self.live_frame.pack(fill="x", padx=10, pady=(5, 5))
+        ttk.Label(self.live_frame, text="Поточні значення", style="Monitor.TLabel",
+                  font=(FONT_FAMILY, FONT_SIZE["section"], "bold")).pack(anchor="w", pady=(0, 4))
+        self.live_header = MeasurementHeader(self.live_frame)
+        self.live_header.pack(fill="x")
         self.tree_live = ttk.Treeview(
             self.live_frame,
             columns=("date", "time"),
             show="",
             height=1,
-            style="Live.Treeview",
+            style="MeasurementLive.Treeview",
         )
         self.tree_live.pack(fill="x")
         self._configure_columns(["date", "time"])
@@ -87,27 +86,23 @@ class MonitorScreen(ttk.Frame):
         self.scrollbar_x = ttk.Scrollbar(self, orient="horizontal", command=self.scroll_both)
         self.scrollbar_x.pack(fill="x", padx=10, pady=(0, 5))
         self.tree_history.configure(xscrollcommand=self.update_scrollbar)
-        self.tree_live.configure(xscrollcommand=self.update_scrollbar)
 
-        buttons = ttk.Frame(self)
+        buttons = ttk.Frame(self, style="Monitor.TFrame")
         buttons.pack(fill="x", padx=10, pady=(5, 8))
-        ttk.Button(buttons, text="ГОЛОВНЕ МЕНЮ", style="Monitor.TButton", command=on_menu).pack(side="left", padx=(0, 8))
-        ttk.Button(buttons, text="Зупинити вимірювання", style="Action.TButton", command=on_stop).pack(
-            side="left", padx=(0, 8)
-        )
-        ttk.Button(buttons, text="Сформувати звіт", style="Action.TButton", command=on_report).pack(
-            side="left", padx=8
-        )
-        ttk.Button(buttons, text="Експорт даних", style="Action.TButton", command=on_export).pack(
-            side="left", padx=8
-        )
-        ttk.Button(buttons, text="Налаштування", style="Action.TButton", command=on_settings).pack(
-            side="left", padx=8
-        )
+        for title, command in (("ГОЛОВНЕ МЕНЮ", on_menu), ("Зупинити вимірювання", on_stop),
+                               ("Сформувати проміжний звіт", on_report), ("Експорт даних", on_export)):
+            stop = title == "Зупинити вимірювання"
+            ctk.CTkButton(buttons, text=title, command=command,
+                          fg_color="#C56A13" if stop else COLOR["primary"] if title == "ГОЛОВНЕ МЕНЮ" else COLOR["surface"],
+                          hover_color="#A9540C" if stop else COLOR["primary_hover"] if title == "ГОЛОВНЕ МЕНЮ" else COLOR["menu_hover"],
+                          text_color=COLOR["surface"] if stop or title == "ГОЛОВНЕ МЕНЮ" else COLOR["primary"],
+                          border_width=1, border_color=COLOR["border"], corner_radius=ELEMENT["field_radius"],
+                          height=ELEMENT["field_height"], font=(FONT_FAMILY, FONT_SIZE["button"], "bold")
+                          ).pack(side="left", padx=(0, 8))
 
-        self.connection_label = ttk.Label(self, text="", anchor="w", font=("Arial", 12))
+        self.connection_label = ttk.Label(self, text="", anchor="w", style="Monitor.TLabel", font=("Arial", 10))
         self.connection_label.pack(fill="x", padx=12, pady=3)
-        self.counters_label = ttk.Label(self, text="", anchor="w", font=("Arial", 12))
+        self.counters_label = ttk.Label(self, text="", anchor="w", style="Monitor.TLabel", font=("Arial", 10))
         self.counters_label.pack(fill="x", padx=12, pady=(3, 8))
 
     def _create_header(self, project_dir: Path) -> None:
@@ -117,13 +112,14 @@ class MonitorScreen(ttk.Frame):
             shrink_factor = max(1, (self.company_logo.width() + 159) // 160)
             if shrink_factor > 1:
                 self.company_logo = self.company_logo.subsample(shrink_factor, shrink_factor)
-            logo = ttk.Label(self.top_frame, image=self.company_logo)
+            logo = ttk.Label(self.top_frame, image=self.company_logo, style="Monitor.TLabel")
         except tk.TclError:
             logo = ttk.Label(
                 self.top_frame,
                 text="БІОЛІК ФАРМА",
                 font=("Arial", 15, "bold"),
-                foreground="#1765B3",
+                foreground=COLOR["primary"],
+                background=COLOR["background"],
             )
         self.top_frame.columnconfigure(1, weight=1)
         self.top_frame.columnconfigure(2, minsize=ELEMENT["user_badge_width"] + 24)
@@ -131,12 +127,14 @@ class MonitorScreen(ttk.Frame):
         self.version_label = ttk.Label(
             self.top_frame,
             text=f"LyoStalker v{APP_VERSION}",
+            style="Monitor.TLabel",
             font=("Arial", 11, "bold"),
         )
         self.version_label.grid(row=1, column=2, sticky="e", padx=(0, 10), pady=(4, 0))
         self.cycle_info_label = ttk.Label(
             self.top_frame,
             text="ID циклу: —\nПрепарат: —\nПочаток: —",
+            style="Monitor.TLabel",
             font=("Arial", 12),
             justify="center",
             anchor="center",
@@ -181,7 +179,7 @@ class MonitorScreen(ttk.Frame):
             self.tree_live.delete(item)
 
     def _configure_columns(self, columns: list[str]) -> None:
-        widths = {"date": self.DATE_WIDTH, "time": self.TIME_WIDTH, ADD_COLUMN: self.ADD_WIDTH}
+        widths = {"date": self.DATE_WIDTH, "time": self.TIME_WIDTH}
         widths.update({mac: self.LOGGER_WIDTH for mac in self.selected_macs})
         widths.update({PRESSURE_PREFIX + serial: self.LOGGER_WIDTH for serial in self.selected_pressure_ids})
         self.header_widths = widths
@@ -190,37 +188,7 @@ class MonitorScreen(ttk.Frame):
                 width = widths.get(column, self.LOGGER_WIDTH)
                 tree.column(column, width=width, minwidth=width, stretch=False, anchor="center")
 
-        if tuple(columns) != self.header_columns:
-            for widget in self.header_inner.winfo_children():
-                widget.destroy()
-            self.header_labels = {}
-            for column in columns:
-                width = widths.get(column, self.LOGGER_WIDTH)
-                cell = ttk.Frame(self.header_inner, width=width, height=self.HEADER_HEIGHT)
-                cell.pack(side="left", fill="y")
-                cell.pack_propagate(False)
-                if column == ADD_COLUMN:
-                    label = ttk.Button(
-                        cell,
-                        text="＋ Додати регістратор",
-                        command=self.on_add_logger,
-                    )
-                else:
-                    label = ttk.Label(
-                        cell,
-                        text="",
-                        anchor="center",
-                        justify="center",
-                        font=("Arial", 10, "bold"),
-                        padding=(4, 3),
-                    )
-                label.pack(fill="both", expand=True)
-                self.header_labels[column] = label
-            self.header_columns = tuple(columns)
-
-        total_width = sum(widths.get(column, self.LOGGER_WIDTH) for column in columns)
-        self.header_canvas.itemconfigure(self.header_window, width=total_width, height=self.HEADER_HEIGHT)
-        self.header_canvas.configure(scrollregion=(0, 0, total_width, self.HEADER_HEIGHT))
+        self.header_canvas.set_headers(dict.fromkeys(columns, ""))
 
     def render(
         self,
@@ -230,8 +198,8 @@ class MonitorScreen(ttk.Frame):
         connection_text: str,
         counters_text: str,
     ) -> None:
-        for column, label in self.header_labels.items():
-            label.configure(text=header_texts.get(column, ""))
+        self.header_canvas.set_headers(header_texts)
+        self.live_header.set_headers(header_texts)
         if self._rendered_records > len(history) or (
             self._rendered_records and history[self._rendered_records - 1] is not self._last_record
         ):
@@ -242,11 +210,11 @@ class MonitorScreen(ttk.Frame):
             record = history[row_index]
             values = [record.time.strftime("%d.%m.%Y"), record.time.strftime("%H:%M:%S")]
             values.extend(
-                "" if record.values.get(mac) is None else f"{record.values[mac]:.1f} °C"
+                temperature_text(record.values.get(mac))
                 for mac in self.selected_macs
             )
             values.extend(
-                "" if record.pressures.get(serial) is None else f"{record.pressures[serial]:.4f} mbar"
+                pressure_text(record.pressures.get(serial))
                 for serial in self.selected_pressure_ids
             )
             self.tree_history.insert(
@@ -270,10 +238,13 @@ class MonitorScreen(ttk.Frame):
         self.tree_history.xview(*args)
         self.tree_live.xview(*args)
         self.header_canvas.xview(*args)
+        self.live_header.xview(*args)
 
     def update_scrollbar(self, first: float, last: float) -> None:
         first_fraction = float(first)
         last_fraction = float(last)
         self.scrollbar_x.set(str(first_fraction), str(last_fraction))
         self.header_canvas.xview_moveto(first_fraction)
+        self.live_header.xview_moveto(first_fraction)
+        self.tree_live.xview_moveto(first_fraction)
 

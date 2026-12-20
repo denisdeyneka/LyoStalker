@@ -35,7 +35,8 @@ from lyostalker.screens.cycle_review import CycleReviewScreen
 from lyostalker.screens.load_info import LoadInfoScreen
 from lyostalker.screens.logger_selection import LoggerSelectionScreen
 from lyostalker.screens.main_menu import MainMenuScreen
-from lyostalker.screens.monitor import ADD_COLUMN, PRESSURE_PREFIX, MonitorScreen
+from lyostalker.screens.monitor import MonitorScreen
+from lyostalker.screens.measurement_columns import ordered_channels, temperature_text, pressure_text
 from lyostalker.screens.welcome import PasswordSetupDialog, WelcomeScreen
 from lyostalker.screens.account_management import AccountManagementScreen
 from lyostalker.screens.audit_trail import AuditTrailScreen
@@ -141,8 +142,8 @@ class LyoStalkerApp:
             root,
             project_dir,
             self.stop_measurement,
-            self.generate_report,
-            self.export_data,
+            self.generate_interim_report,
+            self.export_interim_data,
             self.show_settings_placeholder,
             self.show_add_logger_placeholder,
             self.show_main_menu,
@@ -153,6 +154,7 @@ class LyoStalkerApp:
             self.export_data,
             self.prepare_new_cycle,
             self.show_graph,
+            self.show_main_menu,
         )
         self.account_screen = AccountManagementScreen(
             root,
@@ -253,16 +255,18 @@ class LyoStalkerApp:
         if not self.measurement_active or self.metadata is None:
             self.main_menu_screen.set_live_summary(None)
             return
-        values = []
-        for mac in self.selected_macs:
+        macs, headers = ordered_channels(self.selected_macs, self.selected_pressure_ids, self.logger_placements, self.sensor_label)
+        now = datetime.now()
+        values = [now.strftime("%d.%m.%Y"), now.strftime("%H:%M:%S")]
+        for mac in macs:
             device = self.devices.get(mac)
             value = device.temperature if device and self._logger_status(mac) == "У мережі" else None
-            values.append(f"{self.sensor_label(mac)}: {'—' if value is None else f'{value:.1f} °C'}")
+            values.append(temperature_text(value))
         for serial in self.selected_pressure_ids:
             device = self.pressure_devices.get(serial)
             value = device.pressure_mbar if device and self._pressure_status(serial) == "У мережі" else None
-            values.append(f"PCG {serial}: {'—' if value is None else f'{value:.4f} mbar'}")
-        self.main_menu_screen.set_live_summary(f"Активний цикл {self.metadata.cycle_id}\n" + " · ".join(values))
+            values.append(pressure_text(value))
+        self.main_menu_screen.set_live_summary(f"Активний цикл {self.metadata.cycle_id}", headers, values)
 
     def logout(self) -> None:
         if self.authenticated_user is not None:
@@ -1133,6 +1137,8 @@ class LyoStalkerApp:
     def stop_measurement(self) -> None:
         if not self.measurement_active or self.started_at is None or self.metadata is None:
             return
+        if not messagebox.askyesno("Зупинити вимірювання", "Завершити поточний цикл моніторингу?", parent=self.root):
+            return
         self.finished_at = datetime.now()
         self.measurement_active = False
         stored_records = self.storage.rows(self.metadata.cycle_id)
@@ -1175,19 +1181,28 @@ class LyoStalkerApp:
         self.completed_screen.show_summary(self.cycle_summary_values())
         self.show_screen(self.completed_screen)
 
-    def cycle_summary_values(self) -> list[tuple[str, str]]:
-        if self.completed_cycle is None:
+    def _monitoring_snapshot(self) -> dict | None:
+        if not self.measurement_active or self.metadata is None or self.started_at is None:
+            return None
+        cycle = self.storage.details(self.metadata.cycle_id)
+        cycle["records"] = self.storage.rows(self.metadata.cycle_id)
+        cycle["snapshot_at"] = datetime.now().isoformat(timespec="seconds")
+        return cycle
+
+    def cycle_summary_values(self, cycle: dict | None = None) -> list[tuple[str, str]]:
+        cycle = cycle if cycle is not None else self.completed_cycle
+        if cycle is None:
             return []
-        started = datetime.fromisoformat(self.completed_cycle["started_at"])
-        finished = datetime.fromisoformat(self.completed_cycle["finished_at"])
+        started = datetime.fromisoformat(cycle["started_at"])
+        finished = datetime.fromisoformat(cycle.get("snapshot_at") or cycle["finished_at"])
         seconds = int((finished - started).total_seconds())
         duration = f"{seconds // 3600:02d}:{(seconds % 3600) // 60:02d}:{seconds % 60:02d}"
-        metadata = self.completed_cycle["metadata"]
+        metadata = cycle["metadata"]
         values = [
             ("ID циклу", metadata["cycle_id"]),
             ("Препарат", metadata["product"]),
         ]
-        series_records = self.completed_cycle.get("series", [])
+        series_records = cycle.get("series", [])
         if series_records:
             for index, series in enumerate(series_records, start=1):
                 values.extend([
@@ -1201,16 +1216,17 @@ class LyoStalkerApp:
             ("Примітки", metadata.get("notes") or "—"),
             ("Дата початку", started.strftime("%d.%m.%Y")),
             ("Час початку", started.strftime("%H:%M:%S")),
-            ("Дата завершення", finished.strftime("%d.%m.%Y")),
-            ("Час завершення", finished.strftime("%H:%M:%S")),
-            ("Тривалість процесу", duration),
-            ("Кількість регістраторів", str(len(self.completed_cycle["registrars"]))),
-            ("Кількість датчиків тиску", str(len(self.completed_cycle.get("pressure_sensors", [])))),
-            ("Кількість записів", str(len(self.completed_cycle["records"]))),
+            *(([("Статус", "Моніторинг триває"), ("Станом на", finished.strftime("%d.%m.%Y %H:%M:%S"))]
+               if cycle.get("snapshot_at") else
+               [("Дата завершення", finished.strftime("%d.%m.%Y")), ("Час завершення", finished.strftime("%H:%M:%S"))])),
+            ("Тривалість моніторингу", duration),
+            ("Кількість датчиків температури", str(len(cycle["registrars"]))),
+            ("Кількість датчиків тиску", str(len(cycle.get("pressure_sensors", [])))),
+            ("Кількість записів", str(len(cycle["records"]))),
         ])
         temperatures = [
             value
-            for record in self.completed_cycle["records"]
+            for record in cycle["records"]
             for value in record["values"].values()
             if value is not None
         ]
@@ -1218,11 +1234,10 @@ class LyoStalkerApp:
             values.extend([
                 ("Мінімальна температура", f"{min(temperatures):.1f} °C"),
                 ("Максимальна температура", f"{max(temperatures):.1f} °C"),
-                ("Середня температура", f"{sum(temperatures) / len(temperatures):.1f} °C"),
             ])
         pressures = [
             value
-            for record in self.completed_cycle["records"]
+            for record in cycle["records"]
             for value in record.get("pressures", {}).values()
             if value is not None
         ]
@@ -1230,12 +1245,15 @@ class LyoStalkerApp:
             values.extend([
                 ("Мінімальний тиск", f"{min(pressures):.4f} mbar"),
                 ("Максимальний тиск", f"{max(pressures):.4f} mbar"),
-                ("Середній тиск", f"{sum(pressures) / len(pressures):.4f} mbar"),
             ])
         return values
 
-    def export_data(self) -> None:
-        if self.completed_cycle is None:
+    def export_interim_data(self) -> None:
+        self.export_data(interim=True)
+
+    def export_data(self, interim: bool = False) -> None:
+        cycle = self._monitoring_snapshot() if interim else self.completed_cycle
+        if cycle is None:
             messagebox.showinfo("Експорт", "Спочатку зупиніть вимірювання.")
             return
         if not self._ensure_journal_healthy():
@@ -1244,13 +1262,13 @@ class LyoStalkerApp:
             title="Експорт даних датчиків",
             defaultextension=".csv",
             filetypes=[("CSV", "*.csv")],
-            initialfile=f"{self.completed_cycle['metadata']['cycle_id']}.csv",
+            initialfile=f"{cycle['metadata']['cycle_id']}{'_interim' if interim else ''}.csv",
         )
         if not path:
             return
-        cycle_id = self.completed_cycle["metadata"]["cycle_id"]
+        cycle_id = cycle["metadata"]["cycle_id"]
         try:
-            self.export_service.export_csv(self.completed_cycle, path)
+            self.export_service.export_csv(cycle, path)
         except (OSError, csv.Error) as error:
             technical_ref = self.technical_log.error("Sensor data export failed", error)
             self._record_event(
@@ -1264,19 +1282,23 @@ class LyoStalkerApp:
         self._record_event(
             category="EXPORT", event_type="cycle_data_export_succeeded",
             description="Експортовано вимірювання циклу.", object_type="cycle", object_id=cycle_id,
-            details={"format": "CSV", "record_count": len(self.completed_cycle["records"]), "file_name": Path(path).name},
+            details={"format": "CSV", "record_count": len(cycle["records"]), "file_name": Path(path).name, "interim": interim},
         )
         messagebox.showinfo("Експорт", f"Дані збережено у файл:\n{path}")
 
-    def generate_report(self) -> None:
-        if self.completed_cycle is None:
+    def generate_interim_report(self) -> None:
+        self.generate_report(interim=True)
+
+    def generate_report(self, interim: bool = False) -> None:
+        cycle = self._monitoring_snapshot() if interim else self.completed_cycle
+        if cycle is None:
             messagebox.showinfo("Звіт", "Спочатку зупиніть вимірювання.")
             return
         if not self._ensure_journal_healthy():
             return
-        cycle_id = self.completed_cycle["metadata"]["cycle_id"]
+        cycle_id = cycle["metadata"]["cycle_id"]
         try:
-            report_path = self.export_service.open_html_report(self.completed_cycle, self.cycle_summary_values())
+            report_path = self.export_service.open_html_report(cycle, self.cycle_summary_values(cycle))
         except (OSError, ValueError) as error:
             technical_ref = self.technical_log.error("Cycle report generation failed", error)
             self._record_event(
@@ -1579,39 +1601,20 @@ class LyoStalkerApp:
             self.history.pop(0)
 
     def _render_monitor(self) -> None:
-        header_texts = {"date": "Дата", "time": "Час", ADD_COLUMN: "＋ Додати регістратор"}
-        for mac in self.selected_macs:
-            device = self.devices.get(mac, LoggerDevice(mac))
-            rssi = "—" if device.rssi is None else f"RSSI: {device.rssi} dBm"
-            voltage = "—" if device.voltage is None else f"Батарея: {device.voltage:.2f} V"
-            serial_label = self.sensor_label(mac)
-            if not device.device_id:
-                serial_label = f"{serial_label}\nMAC: {mac}"
-            placement = self.logger_placements.get(mac, {})
-            in_product = "У продукті" if placement.get("in_product") else "Не в продукті"
-            status = self._logger_status(mac)
-            header_texts[mac] = "\n".join([serial_label, rssi, voltage, in_product, status])
-        for serial in self.selected_pressure_ids:
-            device = self.pressure_devices.get(serial, PressureDevice(serial_number=serial))
-            status = self._pressure_status(serial)
-            label = device.model or device.product or "Varian PCG-750"
-            identity = "серійний номер не визначено" if serial == "unknown" else f"№ {serial}"
-            header_texts[PRESSURE_PREFIX + serial] = f"{label} · {identity}\nТиск (mbar)\n{status}"
+        macs, header_texts = ordered_channels(self.selected_macs, self.selected_pressure_ids, self.logger_placements, self.sensor_label)
+        if self.monitor_screen.selected_macs != macs:
+            self.monitor_screen.set_selected_loggers(macs, self.selected_pressure_ids)
 
         now = datetime.now()
         live_values = [now.strftime("%d.%m.%Y"), now.strftime("%H:%M:%S")]
-        for mac in self.selected_macs:
+        for mac in macs:
             device = self.devices.get(mac)
-            if device is None or device.temperature is None:
-                live_values.append("Очікування")
-            else:
-                live_values.append(f"{device.temperature:.1f} °C")
+            value = device.temperature if device and self._logger_status(mac) == "У мережі" else None
+            live_values.append(temperature_text(value))
         for serial in self.selected_pressure_ids:
             device = self.pressure_devices.get(serial)
-            if device is None or device.pressure_mbar is None or self._pressure_status(serial) != "У мережі":
-                live_values.append("Очікування")
-            else:
-                live_values.append(f"{device.pressure_mbar:.4f} mbar")
+            value = device.pressure_mbar if device and self._pressure_status(serial) == "У мережі" else None
+            live_values.append(pressure_text(value))
         self.monitor_screen.render(
             header_texts,
             self.history,
