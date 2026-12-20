@@ -56,6 +56,11 @@ class LyoStalkerApp:
         self.project_dir = project_dir
         apply_ui_theme()
         self.storage_settings = project_dir / "storage_location.json"
+        self.connection_settings = project_dir / "connection_settings.json"
+        import json
+        self.com_port = COM_PORT
+        if self.connection_settings.exists():
+            self.com_port = json.loads(self.connection_settings.read_text(encoding="utf-8")).get("port", COM_PORT)
         directory = project_dir / "data"
         if self.storage_settings.exists():
             import json
@@ -75,7 +80,7 @@ class LyoStalkerApp:
             self.audit_session_id = None
             self.startup_audit_error = str(error)
             self.technical_log.error("Audit journal integrity failure at startup", error)
-        self.serial_reader = SerialReader(COM_PORT, BAUD_RATE, self.technical_log)
+        self.serial_reader = SerialReader(self.com_port, BAUD_RATE, self.technical_log)
 
         self.devices: dict[str, LoggerDevice] = {}
         self.pressure_devices: dict[str, PressureDevice] = {}
@@ -84,6 +89,7 @@ class LyoStalkerApp:
         self.selected_pressure_ids: list[str] = []
         self.logger_placements: dict[str, dict] = {}
         self.pending_load: CycleDraft | None = None
+        self.draft_cycle_id: str | None = None
         self.metadata: CycleMetadata | None = None
         self.series_records: list[dict[str, str | int]] = []
         self.completed_cycle: dict | None = None
@@ -117,7 +123,7 @@ class LyoStalkerApp:
             on_settings=self.open_settings,
             on_audit_trail=self.open_audit_trail,
             on_account_management=self.open_account_management,
-            on_continue_monitoring=self.continue_monitoring,
+            on_continue_monitoring=self.return_to_monitoring,
             on_logout=self.logout,
         )
         self.load_info_screen = LoadInfoScreen(
@@ -139,6 +145,7 @@ class LyoStalkerApp:
             self.export_data,
             self.show_settings_placeholder,
             self.show_add_logger_placeholder,
+            self.show_main_menu,
         )
         self.completed_screen = CompletedCycleScreen(
             root,
@@ -161,6 +168,8 @@ class LyoStalkerApp:
             on_load=self.load_audit_page,
             on_export=self.export_audit_trail,
         )
+        from lyostalker.screens.settings import SettingsScreen
+        self.settings_screen = SettingsScreen(root, self.show_main_menu, self.save_settings)
 
         self.screens = [
             self.welcome_screen,
@@ -172,6 +181,7 @@ class LyoStalkerApp:
             self.completed_screen,
             self.account_screen,
             self.audit_screen,
+            self.settings_screen,
         ]
         for screen in self.screens:
             screen.place(x=0, y=0, relwidth=1, relheight=1)
@@ -229,7 +239,30 @@ class LyoStalkerApp:
 
     def show_main_menu(self) -> None:
         self.main_menu_screen.set_recovery_available(self.recovery_cycle_available)
+        self._refresh_menu_live()
         self.show_screen(self.main_menu_screen)
+
+    def return_to_monitoring(self) -> None:
+        if self.measurement_active:
+            self.show_screen(self.monitor_screen)
+            self._render_monitor()
+        else:
+            self.continue_monitoring()
+
+    def _refresh_menu_live(self) -> None:
+        if not self.measurement_active or self.metadata is None:
+            self.main_menu_screen.set_live_summary(None)
+            return
+        values = []
+        for mac in self.selected_macs:
+            device = self.devices.get(mac)
+            value = device.temperature if device and self._logger_status(mac) == "У мережі" else None
+            values.append(f"{self.sensor_label(mac)}: {'—' if value is None else f'{value:.1f} °C'}")
+        for serial in self.selected_pressure_ids:
+            device = self.pressure_devices.get(serial)
+            value = device.pressure_mbar if device and self._pressure_status(serial) == "У мережі" else None
+            values.append(f"PCG {serial}: {'—' if value is None else f'{value:.4f} mbar'}")
+        self.main_menu_screen.set_live_summary(f"Активний цикл {self.metadata.cycle_id}\n" + " · ".join(values))
 
     def logout(self) -> None:
         if self.authenticated_user is not None:
@@ -324,7 +357,9 @@ class LyoStalkerApp:
             description="Успішний вхід користувача.",
             object_type="user_account", object_id=user.user_id, actor=user,
         )
-        if self.recovery_cycle_available and user.role in {"ADMIN", "OPERATOR"}:
+        if self.measurement_active:
+            self.show_main_menu()
+        elif self.recovery_cycle_available and user.role in {"ADMIN", "OPERATOR"}:
             self.continue_monitoring()
         elif user.role == "ADMIN" or show_menu_after_password_setup:
             self.show_main_menu()
@@ -347,8 +382,34 @@ class LyoStalkerApp:
     def open_settings(self) -> None:
         if not self._is_admin():
             return
-        from lyostalker.screens.history import StorageSettings
-        StorageSettings(self.root, self.storage.directory, self.move_storage)
+        self.settings_screen.load(self.storage.directory, self.com_port)
+        self.show_screen(self.settings_screen)
+
+    def save_settings(self, directory: str, port: str) -> None:
+        import json
+        import os
+        if not self._is_admin():
+            return
+        if not port:
+            self.settings_screen.error.configure(text="Оберіть COM-порт.")
+            return
+        if self.measurement_active or self.storage.active_cycles():
+            self.settings_screen.error.configure(text="Зміни доступні після завершення активного циклу.")
+            return
+        try:
+            if Path(directory).resolve() != self.storage.directory.resolve():
+                self.move_storage(Path(directory))
+            if port != self.com_port:
+                temp = self.connection_settings.with_suffix(".tmp")
+                temp.write_text(json.dumps({"port": port}), encoding="utf-8")
+                os.replace(temp, self.connection_settings)
+                self.serial_reader.stop()
+                self.com_port = port
+                self.serial_reader = SerialReader(port, BAUD_RATE, self.technical_log)
+                self.com_status = "Відключено"
+            self.show_main_menu()
+        except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
+            self.settings_screen.error.configure(text=str(error))
 
     def move_storage(self, directory: Path) -> None:
         import json
@@ -685,6 +746,9 @@ class LyoStalkerApp:
         return True
 
     def continue_monitoring(self) -> None:
+        if self.measurement_active:
+            self.return_to_monitoring()
+            return
         active = self.storage.active_cycles()
         if not active:
             return
@@ -712,17 +776,26 @@ class LyoStalkerApp:
         self.show_screen(self.load_info_screen)
 
     def prepare_new_cycle(self) -> None:
+        if self.measurement_active:
+            self.return_to_monitoring()
+            return
         if self.storage.active_cycles():
             messagebox.showwarning("Цикл", "Спочатку продовжіть незавершений цикл.")
             self.show_main_menu()
             return
         self.pending_load = None
         self.load_info_screen.clear_validation_error()
-        self.load_info_screen.set_cycle_id("Буде присвоєно під час запуску")
+        try:
+            self.draft_cycle_id = self.storage.allocate_cycle_id()
+        except sqlite3.Error as error:
+            messagebox.showerror("ID циклу", str(error))
+            return
+        self.load_info_screen.set_cycle_id(self.draft_cycle_id)
         self.show_load_info()
 
     def cancel_load_preparation(self) -> None:
         self.pending_load = None
+        self.draft_cycle_id = None
         self.load_info_screen.clear_validation_error()
         self.show_main_menu()
 
@@ -849,7 +922,7 @@ class LyoStalkerApp:
         self.selected_pressure_ids = selected_pressure
         self.logger_placements = placements
         self.stop_logger_search()
-        self.cycle_review_screen.set_configuration(self.pending_load, self._review_logger_rows(), self._review_pressure_rows())
+        self.cycle_review_screen.set_configuration(self.pending_load, self._review_logger_rows(), self._review_pressure_rows(), self.draft_cycle_id or "—")
         self.show_screen(self.cycle_review_screen)
         self._refresh_review_logger_statuses()
 
@@ -932,7 +1005,10 @@ class LyoStalkerApp:
             return
 
         try:
-            cycle_id = self.storage.allocate_cycle_id()
+            cycle_id = self.draft_cycle_id
+            if cycle_id is None or self.storage.contains(cycle_id):
+                messagebox.showerror("ID циклу", "ID вже зайнятий або не визначений. Відкрийте форму завантаження знову.")
+                return
         except OSError as error:
             technical_ref = self.technical_log.error("Failed to allocate cycle ID", error)
             self._record_event(
@@ -1012,6 +1088,7 @@ class LyoStalkerApp:
         self.finished_at = None
         self.completed_cycle = None
         self.pending_load = None
+        self.draft_cycle_id = None
         self.measurement_active = True
         self.history.clear()
         self.current_record_time = None
@@ -1317,7 +1394,7 @@ class LyoStalkerApp:
                     category="SYSTEM",
                     event_type="receiver_connection_restored" if message.get("connected") else "receiver_connection_lost",
                     description="Відновлено зв’язок з ESP32." if message.get("connected") else "Втрачено зв’язок з ESP32.",
-                    object_type="receiver", object_id=COM_PORT,
+                    object_type="receiver", object_id=self.com_port,
                     outcome="SUCCESS" if message.get("connected") else "WARNING",
                     details={
                         "old_status": old_status,
@@ -1339,7 +1416,7 @@ class LyoStalkerApp:
                 self._record_event(
                     category="SYSTEM", event_type="receiver_status_changed",
                     description=f"Стан ESP32 змінено: {old_status} → {self.esp32_status}.",
-                    object_type="receiver", object_id=COM_PORT,
+                    object_type="receiver", object_id=self.com_port,
                     details={"old_status": old_status, "new_status": self.esp32_status, "cycle_id": self.metadata.cycle_id if self.metadata else None},
                     system_actor=True,
                 )
@@ -1463,7 +1540,10 @@ class LyoStalkerApp:
             self._refresh_review_logger_statuses()
         if self.measurement_active:
             self._check_record_interval()
-            self._render_monitor()
+            if self.current_screen is self.monitor_screen:
+                self._render_monitor()
+            elif self.current_screen is self.main_menu_screen:
+                self._refresh_menu_live()
         self._schedule_update()
 
     def _check_record_interval(self) -> None:
@@ -1526,7 +1606,6 @@ class LyoStalkerApp:
                 live_values.append("Очікування")
             else:
                 live_values.append(f"{device.temperature:.1f} °C")
-        live_values.append("")
         for serial in self.selected_pressure_ids:
             device = self.pressure_devices.get(serial)
             if device is None or device.pressure_mbar is None or self._pressure_status(serial) != "У мережі":
@@ -1537,7 +1616,7 @@ class LyoStalkerApp:
             header_texts,
             self.history,
             live_values,
-            f"ESP32: {self.esp32_status}    COM: {self.com_status}    Порт: {COM_PORT}",
+            f"ESP32: {self.esp32_status}    COM: {self.com_status}    Порт: {self.com_port}",
             (
                 f"Регістраторів: {len(self.selected_macs)}    Датчиків тиску: {len(self.selected_pressure_ids)}    Записів: {len(self.history)}    "
                 f"Інтервал запису: {RECORD_INTERVAL_SECONDS} с"

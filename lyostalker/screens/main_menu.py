@@ -235,6 +235,14 @@ class MainMenuScreen(ctk.CTkFrame):
             padx=ELEMENT["menu_outer_padding"],
             pady=(0, 20),
         )
+        self.live_card = ctk.CTkFrame(self, fg_color=COLOR["surface"], corner_radius=ELEMENT["corner_radius"],
+                                      border_width=1, border_color=COLOR["border"])
+        self.live_text = ctk.CTkLabel(self.live_card, text="", text_color=COLOR["text"],
+                                      font=(FONT_FAMILY, FONT_SIZE["field"]), anchor="w", justify="left")
+        self.live_text.pack(side="left", fill="x", expand=True, padx=16, pady=10)
+        ctk.CTkButton(self.live_card, text="ДО МОНІТОРИНГУ", command=on_continue_monitoring,
+                      fg_color=COLOR["primary"], hover_color=COLOR["primary_hover"],
+                      height=ELEMENT["button_height"]).pack(side="right", padx=16)
         ctk.CTkButton(
             footer,
             text="←  Вийти",
@@ -258,6 +266,13 @@ class MainMenuScreen(ctk.CTkFrame):
             padx=8,
             pady=8,
         )
+
+    def set_live_summary(self, summary: str | None) -> None:
+        if summary is None:
+            self.live_card.pack_forget()
+        else:
+            self.live_text.configure(text=summary)
+            self.live_card.pack(side="bottom", fill="x", padx=ELEMENT["menu_outer_padding"], pady=(0, 10))
 
     def set_recovery_available(self, available: bool) -> None:
         """Show the recovery entry only when application state requests it."""

@@ -5,7 +5,7 @@ from tkinter import ttk
 from pathlib import Path
 
 from lyostalker.config import APP_VERSION
-from lyostalker.ui_theme import ELEMENT
+from lyostalker.ui_theme import COLOR, ELEMENT
 
 
 ADD_COLUMN = "add_logger"
@@ -28,9 +28,16 @@ class MonitorScreen(ttk.Frame):
         on_export,
         on_settings,
         on_add_logger,
+        on_menu,
     ) -> None:
         super().__init__(parent)
         self.on_add_logger = on_add_logger
+        style = ttk.Style(self)
+        style.configure("Monitor.TFrame", background=COLOR["background"])
+        style.configure("Monitor.TLabel", background=COLOR["background"], foreground=COLOR["text"])
+        style.configure("Monitor.TButton", background=COLOR["primary"], foreground=COLOR["surface"], padding=(14, 10))
+        style.map("Monitor.TButton", background=[("active", COLOR["primary_hover"])])
+        self.configure(style="Monitor.TFrame")
         self._rendered_records = 0
         self._last_record = None
         self.selected_macs: list[str] = []
@@ -39,7 +46,7 @@ class MonitorScreen(ttk.Frame):
         self.header_columns: tuple[str, ...] = ()
         self.header_widths: dict[str, int] = {}
 
-        self.top_frame = ttk.Frame(self)
+        self.top_frame = ttk.Frame(self, style="Monitor.TFrame")
         self.top_frame.pack(fill="x", padx=12, pady=(12, 10))
         self._create_header(project_dir)
 
@@ -58,7 +65,7 @@ class MonitorScreen(ttk.Frame):
             self.history_frame,
             height=self.HEADER_HEIGHT,
             highlightthickness=0,
-            background="#FFFFFF",
+            background=COLOR["surface"],
         )
         self.header_inner = ttk.Frame(self.header_canvas)
         self.header_window = self.header_canvas.create_window((0, 0), window=self.header_inner, anchor="nw")
@@ -84,6 +91,7 @@ class MonitorScreen(ttk.Frame):
 
         buttons = ttk.Frame(self)
         buttons.pack(fill="x", padx=10, pady=(5, 8))
+        ttk.Button(buttons, text="ГОЛОВНЕ МЕНЮ", style="Monitor.TButton", command=on_menu).pack(side="left", padx=(0, 8))
         ttk.Button(buttons, text="Зупинити вимірювання", style="Action.TButton", command=on_stop).pack(
             side="left", padx=(0, 8)
         )
@@ -163,7 +171,7 @@ class MonitorScreen(ttk.Frame):
         self._last_record = None
         self.selected_macs = list(selected_macs)
         self.selected_pressure_ids = list(selected_pressure_ids or [])
-        columns = ["date", "time"] + self.selected_macs + [ADD_COLUMN] + [PRESSURE_PREFIX + serial for serial in self.selected_pressure_ids]
+        columns = ["date", "time"] + self.selected_macs + [PRESSURE_PREFIX + serial for serial in self.selected_pressure_ids]
         self.tree_history["columns"] = columns
         self.tree_live["columns"] = columns
         self._configure_columns(columns)
@@ -237,7 +245,6 @@ class MonitorScreen(ttk.Frame):
                 "" if record.values.get(mac) is None else f"{record.values[mac]:.1f} °C"
                 for mac in self.selected_macs
             )
-            values.append("")
             values.extend(
                 "" if record.pressures.get(serial) is None else f"{record.pressures[serial]:.4f} mbar"
                 for serial in self.selected_pressure_ids

@@ -8,66 +8,73 @@ from typing import Any
 from lyostalker.models import LoggerDevice, PressureDevice
 from lyostalker.ui_theme import COLOR, ELEMENT, FONT_FAMILY, FONT_SIZE
 
+LOGGER_COLUMNS = ("Обрати", "Серійний номер", "Температура", "Рівень сигналу", "Батарея", "Розташування щупу", "Полиця", "Примітки")
+LOGGER_WIDTHS = (0.06, 0.21, 0.11, 0.12, 0.09, 0.16, 0.08, 0.17)
+
+
+def place_column(widget, column):
+    widget.place(relx=sum(LOGGER_WIDTHS[:column]), rely=0.5, anchor="w",
+                 relwidth=LOGGER_WIDTHS[column] - 0.006, x=3)
+
 
 class LoggerRow(ctk.CTkFrame):
     def __init__(self, parent: tk.Misc, mac: str, on_change: Callable[[], None]) -> None:
-        super().__init__(parent, fg_color=COLOR["surface"], corner_radius=ELEMENT["field_radius"], border_width=1, border_color=COLOR["border"])
+        super().__init__(parent, height=58, fg_color=COLOR["surface"], corner_radius=ELEMENT["field_radius"], border_width=1, border_color=COLOR["border"])
         self.mac = mac
         self.selected = tk.BooleanVar(master=self, value=False)
         self.in_product = tk.BooleanVar(master=self, value=False)
+        self.location = tk.StringVar(master=self, value="На полиці")
         self.shelf = tk.StringVar(master=self, value="")
         self.note = tk.StringVar(master=self, value="")
         self._on_change = on_change
 
-        widths = (0.45, 2.1, 0.9, 0.85, 0.9, 1.05, 0.72, 1.35, 1.0)
-        for column, weight in enumerate(widths):
-            self.grid_columnconfigure(column, weight=max(1, round(weight * 10)))
-
         self.checkbox = ctk.CTkCheckBox(self, text="", variable=self.selected, command=self._selection_changed, width=30, checkbox_width=20, checkbox_height=20, corner_radius=5, fg_color=COLOR["primary"], hover_color=COLOR["primary_hover"], border_color=COLOR["border"])
-        self.checkbox.grid(row=0, column=0, rowspan=2, padx=(12, 5), pady=8)
+        place_column(self.checkbox, 0)
 
         identity = ctk.CTkFrame(self, fg_color="transparent")
-        identity.grid(row=0, column=1, rowspan=2, sticky="ew", padx=6, pady=6)
+        place_column(identity, 1)
         self.serial_label = ctk.CTkLabel(identity, text="Серійний номер не визначено", text_color=COLOR["text"], font=(FONT_FAMILY, FONT_SIZE["field"], "bold"), anchor="w")
         self.serial_label.pack(fill="x")
-        ctk.CTkLabel(identity, text=f"MAC: {mac}", text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["description"]), anchor="w").pack(fill="x")
 
         self.temperature_label = self._value_label(2)
         self.rssi_label = self._value_label(3)
         self.battery_label = self._value_label(4)
 
-        self.product_switch = ctk.CTkSwitch(self, text="Так", variable=self.in_product, onvalue=True, offvalue=False, command=on_change, switch_width=36, switch_height=20, progress_color=COLOR["primary"], button_color=COLOR["surface"], button_hover_color=COLOR["border"], font=(FONT_FAMILY, FONT_SIZE["description"]))
-        self.product_switch.grid(row=0, column=5, rowspan=2, sticky="w", padx=5, pady=7)
-        self.in_product.trace_add("write", self._update_probe_label)
+        self.product_switch = ctk.CTkComboBox(self, values=["В препараті", "На полиці"], variable=self.location,
+            state="readonly", height=ELEMENT["field_height"], corner_radius=ELEMENT["field_radius"],
+            button_color=COLOR["primary"], button_hover_color=COLOR["primary_hover"],
+            fg_color=COLOR["surface"], border_color=COLOR["border"], font=(FONT_FAMILY, FONT_SIZE["description"]),
+            command=self._location_changed)
+        place_column(self.product_switch, 5)
 
         self.shelf_combo = ctk.CTkComboBox(self, values=[""] + [str(number) for number in range(1, 9)], variable=self.shelf, state="readonly", height=ELEMENT["field_height"], corner_radius=ELEMENT["field_radius"], border_color=COLOR["border"], fg_color=COLOR["surface"], font=(FONT_FAMILY, FONT_SIZE["field"]), dropdown_font=(FONT_FAMILY, FONT_SIZE["field"]), button_color=COLOR["primary"], button_hover_color=COLOR["primary_hover"], command=lambda _value: on_change())
         self.shelf_combo.set("")
-        self.shelf_combo.grid(row=0, column=6, rowspan=2, sticky="ew", padx=5, pady=7)
+        place_column(self.shelf_combo, 6)
 
         self.note_entry = ctk.CTkEntry(self, textvariable=self.note, height=ELEMENT["field_height"], corner_radius=ELEMENT["field_radius"], border_color=COLOR["border"], fg_color=COLOR["surface"], font=(FONT_FAMILY, FONT_SIZE["field"]), placeholder_text="Примітки")
-        self.note_entry.grid(row=0, column=7, rowspan=2, sticky="ew", padx=5, pady=7)
+        place_column(self.note_entry, 7)
         self.note.trace_add("write", lambda *_args: on_change())
 
-        self.status_label = self._value_label(8)
         self._update_controls()
 
     def _value_label(self, column: int) -> ctk.CTkLabel:
         label = ctk.CTkLabel(self, text="—", text_color=COLOR["text"], font=(FONT_FAMILY, FONT_SIZE["field"]), anchor="w")
-        label.grid(row=0, column=column, rowspan=2, sticky="ew", padx=5, pady=7)
+        place_column(label, column)
         return label
 
     def _selection_changed(self) -> None:
         self._update_controls()
         self._on_change()
 
-    def _update_probe_label(self, *_args: Any) -> None:
-        self.product_switch.configure(text="Так" if self.in_product.get() else "Ні")
+    def _location_changed(self, value: str) -> None:
+        self.in_product.set(value == "В препараті")
+        self._on_change()
 
     def _update_controls(self) -> None:
         enabled = self.selected.get()
         self.configure(fg_color=COLOR["surface"] if enabled else COLOR["menu_hover"], border_color=COLOR["primary"] if enabled else COLOR["border"])
         state = "normal" if enabled else "disabled"
-        self.product_switch.configure(state=state)
+        self.product_switch.configure(state="readonly" if enabled else "disabled")
         self.shelf_combo.configure(state="readonly" if enabled else "disabled")
         self.note_entry.configure(state=state)
 
@@ -76,7 +83,6 @@ class LoggerRow(ctk.CTkFrame):
         self.temperature_label.configure(text="—" if device.temperature is None else f"{device.temperature:.1f} °C")
         self.rssi_label.configure(text="—" if device.rssi is None else f"{device.rssi} dBm")
         self.battery_label.configure(text="—" if device.voltage is None else f"{device.voltage:.2f} V")
-        self.status_label.configure(text=status, text_color=COLOR["primary"] if status == "У мережі" else COLOR["error"] if status == "Не в мережі" else COLOR["muted"])
 
     def placement(self) -> dict[str, Any]:
         return {
@@ -141,16 +147,21 @@ class LoggerSelectionScreen(ctk.CTkFrame):
 
         table_card = ctk.CTkFrame(self, fg_color=COLOR["surface"], corner_radius=ELEMENT["corner_radius"], border_width=1, border_color=COLOR["border"])
         table_card.pack(fill="both", expand=True, padx=ELEMENT["menu_outer_padding"], pady=(0, 12))
-        for column, weight in enumerate((1, 22, 9, 9, 9, 12, 8, 14, 11)):
-            table_card.grid_columnconfigure(column, weight=weight)
-        headings = ("Обрати", "Серійний номер", "Температура", "Рівень сигналу", "Батарея", "Розташування щупу", "Полиця", "Примітки", "Стан зв’язку")
+        table_card.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(table_card, text="ДАТЧИКИ ТЕМПЕРАТУРИ", text_color=COLOR["primary"],
+                    font=(FONT_FAMILY, FONT_SIZE["section"], "bold"), anchor="w").grid(
+                        row=0, column=0, sticky="ew", padx=16, pady=(12, 0))
+        headings = LOGGER_COLUMNS
+        heading_row = ctk.CTkFrame(table_card, fg_color="transparent", height=44)
+        heading_row.grid(row=1, column=0, sticky="ew", padx=8, pady=(6, 0))
         for column, text in enumerate(headings):
-            ctk.CTkLabel(table_card, text=text, text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["description"], "bold"), anchor="w").grid(row=0, column=column, sticky="ew", padx=7, pady=(12, 6))
+            label = ctk.CTkLabel(heading_row, text=text, text_color=COLOR["muted"],
+                                 font=(FONT_FAMILY, FONT_SIZE["description"], "bold"), anchor="w")
+            place_column(label, column)
         self.list_frame = ctk.CTkScrollableFrame(table_card, fg_color="transparent", corner_radius=0, scrollbar_button_color=COLOR["border"], scrollbar_button_hover_color=COLOR["muted"])
-        self.list_frame.grid(row=1, column=0, columnspan=len(headings), sticky="nsew", padx=8, pady=(0, 8))
-        table_card.grid_rowconfigure(1, weight=1)
-        for column, weight in enumerate((1, 22, 9, 9, 9, 12, 8, 14, 11)):
-            self.list_frame.grid_columnconfigure(column, weight=weight)
+        self.list_frame.grid(row=2, column=0, sticky="nsew", padx=8, pady=(0, 8))
+        table_card.grid_rowconfigure(2, weight=1)
+        self.list_frame.grid_columnconfigure(0, weight=1)
         self.empty_label = ctk.CTkLabel(self.list_frame, text="Пошук триває. Регістратори ще не знайдені.", text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["field"]))
         self.empty_label.grid(row=0, column=0, columnspan=len(headings), sticky="ew", pady=28)
         self.pressure_section_label = ctk.CTkLabel(self.list_frame, text="ДАТЧИКИ ТИСКУ", text_color=COLOR["primary"], font=(FONT_FAMILY, FONT_SIZE["section"], "bold"), anchor="w")
