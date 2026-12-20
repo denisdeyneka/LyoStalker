@@ -5,8 +5,8 @@ from tkinter import ttk
 
 from lyostalker.ui_theme import COLOR, FONT_FAMILY
 
-DATE_WIDTH = 82
-TIME_WIDTH = 66
+DATE_WIDTH = 100
+TIME_WIDTH = 84
 CHANNEL_WIDTH = 64
 HEADER_HEIGHT = 76
 

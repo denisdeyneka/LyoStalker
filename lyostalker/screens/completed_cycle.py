@@ -18,10 +18,13 @@ class CompletedCycleScreen(ctk.CTkFrame):
                      ).pack(pady=(20, 12))
         self.content = ctk.CTkScrollableFrame(self.card, fg_color="transparent")
         self.content.pack(fill="both", expand=True, padx=28, pady=(0, 16))
+        self.output_status = ctk.CTkLabel(self, text="", text_color=COLOR["primary"],
+                                          font=(FONT_FAMILY, FONT_SIZE["description"]), wraplength=1000)
+        self.output_status.pack(fill="x", padx=40, pady=(0, 8))
         buttons = ctk.CTkFrame(self, fg_color="transparent")
         buttons.pack(fill="x", padx=40, pady=(0, 24))
-        for title, command in (("ГОЛОВНЕ МЕНЮ", on_menu), ("Сформувати звіт", on_report),
-                               ("Експорт даних", on_export), ("Графіки", on_graph),
+        for title, command in (("ГОЛОВНЕ МЕНЮ", on_menu), ("Переглянути звіт", on_report),
+                               ("Переглянути дані", on_export), ("Графіки", on_graph),
                                ("Нове вимірювання", on_new_cycle)):
             ctk.CTkButton(buttons, text=title, command=command,
                           fg_color=COLOR["primary"] if title == "ГОЛОВНЕ МЕНЮ" else COLOR["surface"],
@@ -47,6 +50,9 @@ class CompletedCycleScreen(ctk.CTkFrame):
             ctk.CTkLabel(row, text=value, anchor="w", text_color=COLOR["text"],
                          font=(FONT_FAMILY, FONT_SIZE["field"])
                          ).grid(row=0, column=1, sticky="ew", padx=16, pady=5)
+
+    def set_output_status(self, message: str) -> None:
+        self.output_status.configure(text=message)
 
 
 def show_temperature_graph(parent: tk.Misc, cycle: dict) -> None:

@@ -5,7 +5,7 @@ import json
 import sqlite3
 from datetime import datetime
 import tkinter as tk
-from lyostalker.services.csv_measurements import excel_measurement
+from lyostalker.services.csv_measurements import excel_measurement, measurement_headers
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox
 
@@ -108,14 +108,14 @@ class HistoryWindow(tk.Toplevel):
             else:
                 with open(path, "w", newline="", encoding="utf-8-sig") as f:
                     writer = csv.writer(f, delimiter=";")
-                    labels = {r["mac"]: f"Температура · {r.get('label') or r['mac']} (°C)"
-                              for r in self.data.get("registrars", [])}
-                    labels.update({r["serial_number"]: f"Тиск · PCG-750 № {r['serial_number']} (mbar)"
-                                   for r in self.data.get("pressure_sensors", [])})
-                    writer.writerow(["Час"] + [labels.get(c, c) for c in self.channels])
+                    registrars = self.data.get("registrars", [])
+                    sensors = self.data.get("pressure_sensors", [])
+                    measurement_headers(writer, registrars, sensors)
                     for row in self.store.iter_rows(self.cycle_id):
-                        values = {**row["values"], **row["pressures"]}
-                        writer.writerow([row["time"]] + [excel_measurement(values.get(c)) for c in self.channels])
+                        stamp = datetime.fromisoformat(row["time"])
+                        writer.writerow([stamp.strftime("%d.%m.%Y"), stamp.strftime("%H:%M:%S")]
+                                        + [excel_measurement(row["values"].get(r["mac"])) for r in registrars]
+                                        + [excel_measurement(row["pressures"].get(s["serial_number"])) for s in sensors])
         except OSError as error:
             messagebox.showerror("Експорт", str(error), parent=self)
 

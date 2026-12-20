@@ -18,6 +18,7 @@ from lyostalker.config import (
     OFFLINE_TIMEOUT_SECONDS,
     PRESSURE_OFFLINE_TIMEOUT_SECONDS,
     RECORD_INTERVAL_SECONDS,
+    RECORD_INTERVAL_OPTIONS,
     UI_REFRESH_MS,
 )
 from lyostalker.models import (
@@ -30,6 +31,8 @@ from lyostalker.models import (
     PressureDevice,
 )
 from lyostalker.screens.completed_cycle import CompletedCycleScreen, show_temperature_graph
+from lyostalker.services.output_tasks import backup_database
+from lyostalker.screens.cycle_archive import CycleArchiveScreen
 from lyostalker.screens.components import UserBadge
 from lyostalker.screens.cycle_review import CycleReviewScreen
 from lyostalker.screens.load_info import LoadInfoScreen
@@ -58,7 +61,22 @@ class LyoStalkerApp:
         apply_ui_theme()
         self.storage_settings = project_dir / "storage_location.json"
         self.connection_settings = project_dir / "connection_settings.json"
+        self.interval_settings = project_dir / "logging_settings.json"
+        self.output_settings = project_dir / "output_settings.json"
         import json
+        self.output_paths = {"reports": str(project_dir / "reports"),
+                             "exports": str(project_dir / "exports"),
+                             "backups": str(project_dir / "backups")}
+        if self.output_settings.exists():
+            self.output_paths.update(json.loads(self.output_settings.read_text(encoding="utf-8")))
+        self._last_backup_day = None
+        self._archive_outputs = {}
+        self.record_interval = RECORD_INTERVAL_SECONDS
+        if self.interval_settings.exists():
+            saved_interval = json.loads(self.interval_settings.read_text(encoding="utf-8")).get("seconds")
+            if saved_interval in RECORD_INTERVAL_OPTIONS.values():
+                self.record_interval = saved_interval
+        self.cycle_record_interval = self.record_interval
         self.com_port = COM_PORT
         if self.connection_settings.exists():
             self.com_port = json.loads(self.connection_settings.read_text(encoding="utf-8")).get("port", COM_PORT)
@@ -150,12 +168,14 @@ class LyoStalkerApp:
         )
         self.completed_screen = CompletedCycleScreen(
             root,
-            self.generate_report,
-            self.export_data,
+            self.view_saved_report,
+            self.view_saved_data,
             self.prepare_new_cycle,
             self.show_graph,
             self.show_main_menu,
         )
+        self.archive_screen = CycleArchiveScreen(root, self.storage, self.show_main_menu,
+                                                self.export_archive_cycle, self.report_archive_cycle)
         self.account_screen = AccountManagementScreen(
             root,
             on_back=self.show_main_menu,
@@ -181,6 +201,7 @@ class LyoStalkerApp:
             self.cycle_review_screen,
             self.monitor_screen,
             self.completed_screen,
+            self.archive_screen,
             self.account_screen,
             self.audit_screen,
             self.settings_screen,
@@ -380,16 +401,59 @@ class LyoStalkerApp:
         self._show_unavailable_section("Вакуум-тест — в розробці")
 
     def open_cycle_archive(self) -> None:
-        from lyostalker.screens.history import HistoryWindow
-        HistoryWindow(self.root, self.storage)
+        self.archive_screen.refresh()
+        self.show_screen(self.archive_screen)
+
+    def _archive_cycle(self, cycle_id: str) -> dict:
+        cycle = self.storage.details(cycle_id)
+        cycle["records"] = self.storage.rows(cycle_id)
+        if not cycle.get("finished_at"):
+            cycle["snapshot_at"] = datetime.now().isoformat(timespec="seconds")
+        return cycle
+
+    def export_archive_cycle(self, cycle_id: str, kind: str) -> None:
+        if not self._ensure_journal_healthy():
+            return
+        path = filedialog.asksaveasfilename(parent=self.root, defaultextension=".csv",
+                                           filetypes=[("CSV", "*.csv")], initialfile=f"{cycle_id}.csv")
+        if not path:
+            return
+        try:
+            self.export_service.export_csv(self._archive_cycle(cycle_id), path)
+        except (OSError, ValueError, sqlite3.Error, csv.Error) as error:
+            self._record_event(category="EXPORT", event_type="cycle_data_export_failed",
+                               description="Не вдалося експортувати цикл.", object_type="cycle",
+                               object_id=cycle_id, outcome="FAILURE")
+            messagebox.showerror("Експорт", str(error), parent=self.root)
+            return
+        self._record_event(category="EXPORT", event_type="cycle_data_export_succeeded",
+                           description="Експортовано дані з архіву.", object_type="cycle",
+                           object_id=cycle_id, details={"format": "CSV", "file_name": Path(path).name})
+        messagebox.showinfo("Експорт", f"Збережено: {path}", parent=self.root)
+
+    def report_archive_cycle(self, cycle_id: str) -> None:
+        if not self._ensure_journal_healthy():
+            return
+        try:
+            cycle = self._archive_cycle(cycle_id)
+            self.export_service.open_html_report(cycle, self.cycle_summary_values(cycle))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            self._record_event(category="REPORT", event_type="cycle_report_failed",
+                               description="Не вдалося сформувати звіт архівного циклу.",
+                               object_type="cycle", object_id=cycle_id, outcome="FAILURE")
+            messagebox.showerror("Звіт", str(error), parent=self.root)
+            return
+        self._record_event(category="REPORT", event_type="cycle_report_succeeded",
+                           description="Сформовано звіт архівного циклу.", object_type="cycle", object_id=cycle_id)
 
     def open_settings(self) -> None:
         if not self._is_admin():
             return
-        self.settings_screen.load(self.storage.directory, self.com_port)
+        self.settings_screen.load(self.storage.directory, self.com_port, self.record_interval,
+                                  self.output_paths, f"ESP32: {self.esp32_status} · COM: {self.com_status}")
         self.show_screen(self.settings_screen)
 
-    def save_settings(self, directory: str, port: str) -> None:
+    def save_settings(self, directory: str, port: str, interval_label: str, outputs: dict[str, str]) -> None:
         import json
         import os
         if not self._is_admin():
@@ -397,10 +461,21 @@ class LyoStalkerApp:
         if not port:
             self.settings_screen.error.configure(text="Оберіть COM-порт.")
             return
+        if interval_label not in RECORD_INTERVAL_OPTIONS:
+            self.settings_screen.error.configure(text="Оберіть інтервал запису.")
+            return
         if self.measurement_active or self.storage.active_cycles():
             self.settings_screen.error.configure(text="Зміни доступні після завершення активного циклу.")
             return
         try:
+            if set(outputs) != set(self.output_paths) or any(not p for p in outputs.values()):
+                raise ValueError("Вкажіть усі папки збереження.")
+            for value in outputs.values():
+                folder = Path(value)
+                folder.mkdir(parents=True, exist_ok=True)
+                import tempfile
+                with tempfile.TemporaryFile(dir=folder):
+                    pass
             if Path(directory).resolve() != self.storage.directory.resolve():
                 self.move_storage(Path(directory))
             if port != self.com_port:
@@ -411,6 +486,15 @@ class LyoStalkerApp:
                 self.com_port = port
                 self.serial_reader = SerialReader(port, BAUD_RATE, self.technical_log)
                 self.com_status = "Відключено"
+            seconds = RECORD_INTERVAL_OPTIONS[interval_label]
+            temp = self.interval_settings.with_suffix(".tmp")
+            temp.write_text(json.dumps({"seconds": seconds}), encoding="utf-8")
+            os.replace(temp, self.interval_settings)
+            self.record_interval = seconds
+            temp = self.output_settings.with_suffix(".tmp")
+            temp.write_text(json.dumps(outputs, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp, self.output_settings)
+            self.output_paths = outputs
             self.show_main_menu()
         except (OSError, RuntimeError, ValueError, sqlite3.Error) as error:
             self.settings_screen.error.configure(text=str(error))
@@ -757,6 +841,7 @@ class LyoStalkerApp:
         if not active:
             return
         data = self.storage.details(active[0])
+        self.cycle_record_interval = data.get("record_interval_seconds", RECORD_INTERVAL_SECONDS)
         meta = data["metadata"]
         self.metadata = CycleMetadata(**{k: meta[k] for k in CycleMetadata.__dataclass_fields__ if k in meta})
         self.started_at = datetime.fromisoformat(data["started_at"])
@@ -769,7 +854,7 @@ class LyoStalkerApp:
         self._interval_pressure_values.clear()
         now = datetime.now()
         self.storage.resume(active[0], now.isoformat(timespec="seconds"))
-        self._next_record_at = now + timedelta(seconds=RECORD_INTERVAL_SECONDS)
+        self._next_record_at = now + timedelta(seconds=self.cycle_record_interval)
         self.measurement_active = True
         self.serial_reader.start()
         self.monitor_screen.set_selected_loggers(self.selected_macs, self.selected_pressure_ids)
@@ -1043,6 +1128,7 @@ class LyoStalkerApp:
         started_at = datetime.now()
         cycle = {
             "metadata": metadata.to_dict(),
+            "record_interval_seconds": self.record_interval,
             "started_at": started_at.isoformat(timespec="seconds"),
             "series": series_records,
             "registrars": self._cycle_registrars(),
@@ -1098,7 +1184,8 @@ class LyoStalkerApp:
         self.current_record_time = None
         self._interval_temperature_values.clear()
         self._interval_pressure_values.clear()
-        self._next_record_at = started_at + timedelta(seconds=RECORD_INTERVAL_SECONDS)
+        self.cycle_record_interval = self.record_interval
+        self._next_record_at = started_at + timedelta(seconds=self.cycle_record_interval)
         self.load_info_screen.set_cycle_id(cycle_id)
         self.monitor_screen.set_selected_loggers(self.selected_macs, self.selected_pressure_ids)
         self.monitor_screen.set_cycle(
@@ -1178,8 +1265,54 @@ class LyoStalkerApp:
                     "series": [{"batch": item["batch"], "quantity": item["quantity"]} for item in self.series_records],
                 },
             )
+            self._save_cycle_outputs(cycle)
         self.completed_screen.show_summary(self.cycle_summary_values())
         self.show_screen(self.completed_screen)
+
+    def _save_cycle_outputs(self, cycle: dict) -> None:
+        results = []
+        cycle_id = cycle["metadata"]["cycle_id"]
+        for kind, title in (("reports", "Звіт"), ("exports", "Дані")):
+            try:
+                folder = Path(self.output_paths[kind])
+                folder.mkdir(parents=True, exist_ok=True)
+                if kind == "reports":
+                    self.export_service.open_html_report(cycle, self.cycle_summary_values(cycle),
+                                                         directory=folder, open_browser=False)
+                else:
+                    self.export_service.export_csv(cycle, folder / f"{cycle_id}.csv")
+                results.append(f"{title} збережено")
+                self._record_event(category="EXPORT" if kind == "exports" else "REPORT",
+                    event_type="cycle_data_export_succeeded" if kind == "exports" else "cycle_report_succeeded",
+                    description=f"{title} автоматично збережено.", object_type="cycle", object_id=cycle_id)
+            except (OSError, ValueError, csv.Error) as error:
+                results.append(f"{title}: помилка — {error}")
+                self.technical_log.error(f"Automatic {kind} failed", error)
+        try:
+            backup_database(self.storage.directory / "history.sqlite3", Path(self.output_paths["backups"]))
+            results.append("Резервну копію створено")
+        except (OSError, sqlite3.Error) as error:
+            results.append(f"Резервна копія: помилка — {error}")
+            self.technical_log.error("Cycle backup failed", error)
+        self.completed_screen.set_output_status(" · ".join(results))
+
+    def _view_saved_output(self, kind: str) -> None:
+        import webbrowser
+        if self.completed_cycle is None:
+            return
+        cycle_id = self.completed_cycle["metadata"]["cycle_id"]
+        name = f"report_{cycle_id}.html" if kind == "reports" else f"{cycle_id}.csv"
+        path = Path(self.output_paths[kind]) / name
+        if not path.exists():
+            messagebox.showinfo("Перегляд", "Збережений файл не знайдено.", parent=self.root)
+            return
+        webbrowser.open(path.resolve().as_uri())
+
+    def view_saved_report(self) -> None:
+        self._view_saved_output("reports")
+
+    def view_saved_data(self) -> None:
+        self._view_saved_output("exports")
 
     def _monitoring_snapshot(self) -> dict | None:
         if not self.measurement_active or self.metadata is None or self.started_at is None:
@@ -1551,7 +1684,30 @@ class LyoStalkerApp:
         if self.running:
             self.update_after = self.root.after(UI_REFRESH_MS, self._update_interface)
 
+    def _daily_backup(self) -> None:
+        import threading
+        today = datetime.now().date().isoformat()
+        marker = self.project_dir / "daily_backup.json"
+        if self._last_backup_day == today:
+            return
+        import json
+        self._last_backup_day = today
+        source = self.storage.directory / "history.sqlite3"
+        destination = Path(self.output_paths["backups"])
+        def run():
+            try:
+                if marker.exists() and json.loads(marker.read_text(encoding="utf-8")).get("date") == today:
+                    return
+                backup_database(source, destination)
+                marker.write_text(json.dumps({"date": today}), encoding="utf-8")
+            except (OSError, ValueError, sqlite3.Error) as error:
+                self.technical_log.error("Daily backup failed", error)
+        threading.Thread(target=run, daemon=True).start()
+
     def _update_interface(self) -> None:
+        self._daily_backup()
+        if self.current_screen is self.settings_screen:
+            self.settings_screen.diagnostics.configure(text=f"ESP32: {self.esp32_status} · COM: {self.com_status} · {self.com_port}")
         self.update_after = None
         if not self.running:
             return
@@ -1573,13 +1729,13 @@ class LyoStalkerApp:
             return
         now = datetime.now()
         if self._next_record_at is None:
-            self._next_record_at = now.replace(microsecond=0) + timedelta(seconds=RECORD_INTERVAL_SECONDS)
+            self._next_record_at = now.replace(microsecond=0) + timedelta(seconds=self.cycle_record_interval)
             return
         while now >= self._next_record_at:
             self._create_snapshot(self._next_record_at)
             if not self.measurement_active:
                 return
-            self._next_record_at += timedelta(seconds=RECORD_INTERVAL_SECONDS)
+            self._next_record_at += timedelta(seconds=self.cycle_record_interval)
 
     def _create_snapshot(self, record_time: datetime) -> None:
         values = {mac: self._interval_temperature_values.get(mac) for mac in self.selected_macs}
@@ -1622,7 +1778,7 @@ class LyoStalkerApp:
             f"ESP32: {self.esp32_status}    COM: {self.com_status}    Порт: {self.com_port}",
             (
                 f"Регістраторів: {len(self.selected_macs)}    Датчиків тиску: {len(self.selected_pressure_ids)}    Записів: {len(self.history)}    "
-                f"Інтервал запису: {RECORD_INTERVAL_SECONDS} с"
+                f"Інтервал запису: {self.cycle_record_interval} с"
             ),
         )
 

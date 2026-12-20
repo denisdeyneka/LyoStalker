@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 import webbrowser
 
-from lyostalker.services.csv_measurements import excel_measurement
+from lyostalker.services.csv_measurements import excel_measurement, measurement_headers
 
 
 class CycleStorage:
@@ -68,11 +68,7 @@ class CycleStorage:
             writer = csv.writer(output, delimiter=";")
             registrars = cycle["registrars"]
             pressure_sensors = cycle.get("pressure_sensors", [])
-            writer.writerow(
-                ["Дата", "Час"]
-                + [f"Температура · {logger['label']} (°C)" for logger in registrars]
-                + [f"Тиск · {sensor.get('label') or 'PCG-750'} · № {sensor['serial_number']} (mbar)" for sensor in pressure_sensors]
-            )
+            measurement_headers(writer, registrars, pressure_sensors)
             for record in cycle["records"]:
                 timestamp = datetime.fromisoformat(record["time"])
                 temperatures = record.get("values", {})
@@ -83,7 +79,8 @@ class CycleStorage:
                     + [excel_measurement(pressures.get(sensor["serial_number"])) for sensor in pressure_sensors]
                 )
 
-    def open_html_report(self, cycle: dict, summary: list[tuple[str, str]]) -> Path:
+    def open_html_report(self, cycle: dict, summary: list[tuple[str, str]], *,
+                         directory: Path | None = None, open_browser: bool = True) -> Path:
         rows = "".join(
             f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
             for label, value in summary
@@ -96,10 +93,12 @@ class CycleStorage:
             "th,td{padding:10px;border-bottom:1px solid #ddd;text-align:left}</style>"
             f"<h1>{title}</h1><table>" + rows + "</table>"
         )
-        self.cycles_dir.mkdir(exist_ok=True)
+        destination = directory or self.cycles_dir
+        destination.mkdir(parents=True, exist_ok=True)
         suffix = f"_interim_{datetime.now():%Y%m%d_%H%M%S_%f}" if cycle.get("snapshot_at") else ""
-        path = self.cycles_dir / f"report_{cycle['metadata']['cycle_id']}{suffix}.html"
+        path = destination / f"report_{cycle['metadata']['cycle_id']}{suffix}.html"
         path.write_text(report, encoding="utf-8")
-        webbrowser.open(path.as_uri())
+        if open_browser:
+            webbrowser.open(path.resolve().as_uri())
         return path
 
