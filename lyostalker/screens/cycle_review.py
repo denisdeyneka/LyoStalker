@@ -13,6 +13,8 @@ class CycleReviewScreen(ctk.CTkFrame):
     def __init__(self, parent: tk.Misc, on_back: Callable[[], None], on_start: Callable[[], None]) -> None:
         super().__init__(parent, fg_color=COLOR["background"], corner_radius=0)
         self._device_status_labels: dict[str, ctk.CTkLabel] = {}
+        self._pressure_status_labels: dict[str, ctk.CTkLabel] = {}
+        self._pressure_value_labels: dict[str, ctk.CTkLabel] = {}
 
         header = ctk.CTkFrame(self, fg_color="transparent")
         header.pack(fill="x", padx=ELEMENT["menu_outer_padding"], pady=(24, 10))
@@ -28,10 +30,12 @@ class CycleReviewScreen(ctk.CTkFrame):
         ctk.CTkButton(buttons, text="←  НАЗАД", command=on_back, height=ELEMENT["button_height"], corner_radius=ELEMENT["field_radius"], fg_color=COLOR["surface"], hover_color=COLOR["menu_hover"], text_color=COLOR["primary"], border_width=1, border_color=COLOR["border"], font=(FONT_FAMILY, FONT_SIZE["button"], "bold")).pack(side="left")
         ctk.CTkButton(buttons, text="ПІДТВЕРДИТИ ТА ПОЧАТИ МОНІТОРИНГ", command=on_start, height=ELEMENT["button_height"], corner_radius=ELEMENT["field_radius"], fg_color=COLOR["primary"], hover_color=COLOR["primary_hover"], text_color=COLOR["surface"], font=(FONT_FAMILY, FONT_SIZE["button"], "bold")).pack(side="right")
 
-    def set_configuration(self, draft: CycleDraft, logger_rows: list[dict[str, Any]]) -> None:
+    def set_configuration(self, draft: CycleDraft, logger_rows: list[dict[str, Any]], pressure_rows: list[dict[str, Any]] | None = None) -> None:
         for child in self.content.winfo_children():
             child.destroy()
         self._device_status_labels.clear()
+        self._pressure_status_labels.clear()
+        self._pressure_value_labels.clear()
         self.error_label.configure(text="")
 
         info = self._section("ВІДОМОСТІ ПРО ЗАВАНТАЖЕННЯ")
@@ -56,10 +60,26 @@ class CycleReviewScreen(ctk.CTkFrame):
             status = self._table_row(device_card, index + 1, cells, weights)
             self._device_status_labels[row["mac"]] = status[-1]
 
-    def update_device_statuses(self, statuses: dict[str, str]) -> None:
+        pressure_rows = pressure_rows or []
+        if pressure_rows:
+            pressure_card = self._section("ПРИЗНАЧЕНІ ДАТЧИКИ ТИСКУ")
+            weights = (0.42, 0.28, 0.30)
+            self._table_header(pressure_card, ("Пристрій", "Тиск", "Стан зв’язку"), weights)
+            for index, row in enumerate(pressure_rows):
+                cells = (row["label"], row["pressure"], row["status"])
+                labels = self._table_row(pressure_card, index + 1, cells, weights)
+                self._pressure_value_labels[row["serial_number"]] = labels[1]
+                self._pressure_status_labels[row["serial_number"]] = labels[-1]
+
+    def update_device_statuses(self, statuses: dict[str, str], pressure_statuses: dict[str, str] | None = None, pressure_values: dict[str, str] | None = None) -> None:
         for mac, label in self._device_status_labels.items():
             status = statuses.get(mac, "Не в мережі")
             label.configure(text=status, text_color=COLOR["primary"] if status == "У мережі" else COLOR["error"] if status == "Не в мережі" else COLOR["muted"])
+        for serial_number, label in self._pressure_status_labels.items():
+            status = (pressure_statuses or {}).get(serial_number, "Не в мережі")
+            label.configure(text=status, text_color=COLOR["primary"] if status == "У мережі" else COLOR["error"] if status == "Не в мережі" else COLOR["muted"])
+        for serial_number, label in self._pressure_value_labels.items():
+            label.configure(text=(pressure_values or {}).get(serial_number, "—"))
 
     def show_validation_error(self, message: str) -> None:
         self.error_label.configure(text=message)

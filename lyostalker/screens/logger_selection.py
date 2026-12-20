@@ -5,7 +5,7 @@ import tkinter as tk
 from collections.abc import Callable
 from typing import Any
 
-from lyostalker.models import LoggerDevice
+from lyostalker.models import LoggerDevice, PressureDevice
 from lyostalker.ui_theme import COLOR, ELEMENT, FONT_FAMILY, FONT_SIZE
 
 
@@ -86,10 +86,44 @@ class LoggerRow(ctk.CTkFrame):
         }
 
 
+class PressureRow(ctk.CTkFrame):
+    """Selectable PCG-750 entry discovered through the ESP32 receiver."""
+
+    def __init__(self, parent: tk.Misc, serial_number: str, on_change: Callable[[], None]) -> None:
+        super().__init__(parent, fg_color=COLOR["surface"], corner_radius=ELEMENT["field_radius"], border_width=1, border_color=COLOR["border"])
+        self.serial_number = serial_number
+        self.selected = tk.BooleanVar(master=self, value=False)
+        self._on_change = on_change
+        self.checkbox = ctk.CTkCheckBox(self, text="", variable=self.selected, command=self._selection_changed, width=30, checkbox_width=20, checkbox_height=20, corner_radius=5, fg_color=COLOR["primary"], hover_color=COLOR["primary_hover"], border_color=COLOR["border"])
+        self.checkbox.grid(row=0, column=0, padx=(12, 8), pady=9)
+        self.identity_label = ctk.CTkLabel(self, text=f"Varian PCG-750 · № {serial_number}", text_color=COLOR["text"], font=(FONT_FAMILY, FONT_SIZE["field"], "bold"), anchor="w")
+        self.identity_label.grid(row=0, column=1, sticky="ew", padx=8, pady=8)
+        self.value_label = ctk.CTkLabel(self, text="Тиск: очікування", text_color=COLOR["text"], font=(FONT_FAMILY, FONT_SIZE["field"]), anchor="w")
+        self.value_label.grid(row=0, column=2, sticky="ew", padx=8, pady=8)
+        self.status_label = ctk.CTkLabel(self, text="Очікування", text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["field"]), anchor="w")
+        self.status_label.grid(row=0, column=3, sticky="ew", padx=8, pady=8)
+        for column, weight in enumerate((1, 8, 3, 2)):
+            self.grid_columnconfigure(column, weight=weight)
+
+    def _selection_changed(self) -> None:
+        self.configure(fg_color=COLOR["surface"] if self.selected.get() else COLOR["menu_hover"], border_color=COLOR["primary"] if self.selected.get() else COLOR["border"])
+        self._on_change()
+
+    def update_device(self, device: PressureDevice, status: str) -> None:
+        title = device.model or device.product or "Varian PCG-750"
+        identity = "серійний номер не визначено" if self.serial_number == "unknown" else f"№ {self.serial_number}"
+        self.identity_label.configure(text=f"{title} · {identity}")
+        pressure = "—" if device.pressure_mbar is None else f"{device.pressure_mbar:.4f} mbar"
+        self.value_label.configure(text=f"Тиск: {pressure}")
+        color = COLOR["primary"] if status == "У мережі" else COLOR["error"] if status == "Не в мережі" else COLOR["muted"]
+        self.status_label.configure(text=status, text_color=color)
+
+
 class LoggerSelectionScreen(ctk.CTkFrame):
     def __init__(self, parent: tk.Misc, on_back: Callable[[], None], on_rescan: Callable[[], None], on_confirm: Callable[[], None]) -> None:
         super().__init__(parent, fg_color=COLOR["background"], corner_radius=0)
         self._rows: dict[str, LoggerRow] = {}
+        self._pressure_rows: dict[str, PressureRow] = {}
         self._search_active = False
 
         header = ctk.CTkFrame(self, fg_color="transparent")
@@ -119,6 +153,10 @@ class LoggerSelectionScreen(ctk.CTkFrame):
             self.list_frame.grid_columnconfigure(column, weight=weight)
         self.empty_label = ctk.CTkLabel(self.list_frame, text="Пошук триває. Регістратори ще не знайдені.", text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["field"]))
         self.empty_label.grid(row=0, column=0, columnspan=len(headings), sticky="ew", pady=28)
+        self.pressure_section_label = ctk.CTkLabel(self.list_frame, text="ДАТЧИКИ ТИСКУ", text_color=COLOR["primary"], font=(FONT_FAMILY, FONT_SIZE["section"], "bold"), anchor="w")
+        self.pressure_section_label.grid_remove()
+        self.pressure_hint_label = ctk.CTkLabel(self.list_frame, text="", text_color=COLOR["muted"], font=(FONT_FAMILY, FONT_SIZE["description"]), anchor="w", justify="left", wraplength=900)
+        self.pressure_hint_label.grid_remove()
 
         buttons = ctk.CTkFrame(self, fg_color="transparent")
         buttons.pack(fill="x", padx=ELEMENT["menu_outer_padding"], pady=(0, 20))
@@ -141,10 +179,16 @@ class LoggerSelectionScreen(ctk.CTkFrame):
         for row in self._rows.values():
             row.destroy()
         self._rows.clear()
+        for row in self._pressure_rows.values():
+            row.destroy()
+        self._pressure_rows.clear()
+        self.pressure_section_label.grid_remove()
+        self.pressure_hint_label.grid_remove()
+        self.empty_label.configure(text="Пошук триває. Регістратори ще не знайдені.")
         self.empty_label.grid(row=0, column=0, columnspan=9, sticky="ew", pady=28)
         self.search_status.configure(text="Пошук ще не розпочато")
 
-    def update_devices(self, devices: dict[str, LoggerDevice], label_for_device: Callable[[str], str], status_for_device: Callable[[str], str]) -> None:
+    def update_devices(self, devices: dict[str, LoggerDevice], label_for_device: Callable[[str], str], status_for_device: Callable[[str], str], pressure_devices: dict[str, PressureDevice] | None = None, pressure_status_for_device: Callable[[str], str] | None = None, pressure_hint: str | None = None) -> None:
         for mac, device in devices.items():
             row = self._rows.get(mac)
             if row is None:
@@ -154,13 +198,56 @@ class LoggerSelectionScreen(ctk.CTkFrame):
                 if len(self._rows) == 1:
                     self.empty_label.grid_remove()
             row.update_device(device, label_for_device, status_for_device(mac))
+        pressure_devices = pressure_devices or {}
+        pressure_status_for_device = pressure_status_for_device or (lambda _serial: "Очікування")
+        # Preserve the selection when the receiver learns the serial number.
+        provisional = self._pressure_rows.get("unknown")
+        if provisional and "unknown" not in pressure_devices and len(pressure_devices) == 1:
+            serial = next(iter(pressure_devices))
+            if serial not in self._pressure_rows:
+                selected = provisional.selected.get()
+                self._pressure_rows.pop("unknown").destroy()
+                replacement = PressureRow(self.list_frame, serial, lambda current=serial: self._pressure_selected(current))
+                replacement.selected.set(selected)
+                replacement._selection_changed()
+                self._pressure_rows[serial] = replacement
+        pressure_start_row = len(self._rows) + 1
+        self.pressure_section_label.grid(row=pressure_start_row, column=0, columnspan=9, sticky="ew", padx=10, pady=(20, 6))
+        if pressure_hint is None:
+            pressure_hint = f"Знайдено датчиків: {len(pressure_devices)}" if pressure_devices else "Пошук PCG-750 через RS-232…"
+        self.pressure_hint_label.configure(text=pressure_hint)
+        self.pressure_hint_label.grid(row=pressure_start_row + 1, column=0, columnspan=9, sticky="ew", padx=10, pady=(0, 6))
+        if not self._rows and pressure_devices:
+            self.empty_label.configure(text="BLE-логери не знайдені. Доступні датчики тиску показані нижче.")
+            self.empty_label.grid(row=0, column=0, columnspan=9, sticky="ew", pady=14)
+        for index, (serial_number, device) in enumerate(pressure_devices.items()):
+            row = self._pressure_rows.get(serial_number)
+            if row is None:
+                row = PressureRow(self.list_frame, serial_number, lambda current=serial_number: self._pressure_selected(current))
+                self._pressure_rows[serial_number] = row
+            row.grid(row=pressure_start_row + index + 2, column=0, columnspan=9, sticky="ew", pady=3)
+            row.update_device(device, pressure_status_for_device(serial_number))
+        for serial_number in set(self._pressure_rows) - set(pressure_devices):
+            self._pressure_rows.pop(serial_number).destroy()
+        self._update_count()
+
+    def _pressure_selected(self, selected_serial: str) -> None:
+        selected_row = self._pressure_rows.get(selected_serial)
+        if selected_row is not None and selected_row.selected.get():
+            for serial, row in self._pressure_rows.items():
+                if serial != selected_serial and row.selected.get():
+                    row.selected.set(False)
+                    row.configure(fg_color=COLOR["menu_hover"], border_color=COLOR["border"])
         self._update_count()
 
     def _update_count(self) -> None:
         state = "Пошук триває" if self._search_active else "Пошук призупинено"
-        self.search_status.configure(text=f"{state} · знайдено: {len(self._rows)}")
-        if not self._rows and self._search_active:
-            self.empty_label.configure(text="Пошук триває. Регістратори ще не знайдені.")
+        self.search_status.configure(text=f"{state} · логерів: {len(self._rows)} · датчиків тиску: {len(self._pressure_rows)}")
+        if not self._rows:
+            if self._pressure_rows:
+                self.empty_label.configure(text="BLE-логери не знайдені. Доступні датчики тиску показані нижче.")
+            elif self._search_active:
+                self.empty_label.configure(text="Пошук триває. Регістратори ще не знайдені.")
 
     def show_validation_error(self, message: str) -> None:
         self.error_label.configure(text=message)
@@ -168,7 +255,8 @@ class LoggerSelectionScreen(ctk.CTkFrame):
     def clear_validation_error(self) -> None:
         self.error_label.configure(text="")
 
-    def get_selection(self) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    def get_selection(self) -> tuple[list[str], dict[str, dict[str, Any]], list[str]]:
         selected = [mac for mac, row in self._rows.items() if row.selected.get()]
         placements = {mac: self._rows[mac].placement() for mac in selected}
-        return selected, placements
+        selected_pressure = [serial for serial, row in self._pressure_rows.items() if row.selected.get()]
+        return selected, placements, selected_pressure

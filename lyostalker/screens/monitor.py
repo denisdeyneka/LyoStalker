@@ -9,6 +9,7 @@ from lyostalker.ui_theme import ELEMENT
 
 
 ADD_COLUMN = "add_logger"
+PRESSURE_PREFIX = "pressure:"
 
 
 class MonitorScreen(ttk.Frame):
@@ -31,6 +32,7 @@ class MonitorScreen(ttk.Frame):
         super().__init__(parent)
         self.on_add_logger = on_add_logger
         self.selected_macs: list[str] = []
+        self.selected_pressure_ids: list[str] = []
         self.header_labels: dict[str, ttk.Label | ttk.Button] = {}
         self.header_columns: tuple[str, ...] = ()
         self.header_widths: dict[str, int] = {}
@@ -154,9 +156,10 @@ class MonitorScreen(ttk.Frame):
             )
         )
 
-    def set_selected_loggers(self, selected_macs: list[str]) -> None:
+    def set_selected_loggers(self, selected_macs: list[str], selected_pressure_ids: list[str] | None = None) -> None:
         self.selected_macs = list(selected_macs)
-        columns = ["date", "time"] + self.selected_macs + [ADD_COLUMN]
+        self.selected_pressure_ids = list(selected_pressure_ids or [])
+        columns = ["date", "time"] + self.selected_macs + [ADD_COLUMN] + [PRESSURE_PREFIX + serial for serial in self.selected_pressure_ids]
         self.tree_history["columns"] = columns
         self.tree_live["columns"] = columns
         self._configure_columns(columns)
@@ -168,6 +171,7 @@ class MonitorScreen(ttk.Frame):
     def _configure_columns(self, columns: list[str]) -> None:
         widths = {"date": self.DATE_WIDTH, "time": self.TIME_WIDTH, ADD_COLUMN: self.ADD_WIDTH}
         widths.update({mac: self.LOGGER_WIDTH for mac in self.selected_macs})
+        widths.update({PRESSURE_PREFIX + serial: self.LOGGER_WIDTH for serial in self.selected_pressure_ids})
         self.header_widths = widths
         for tree in (self.tree_history, self.tree_live):
             for column in columns:
@@ -225,6 +229,10 @@ class MonitorScreen(ttk.Frame):
                 for mac in self.selected_macs
             )
             values.append("")
+            values.extend(
+                "" if record.pressures.get(serial) is None else f"{record.pressures[serial]:.4f} mbar"
+                for serial in self.selected_pressure_ids
+            )
             self.tree_history.insert(
                 "", "end", values=values,
                 tags=("row_odd" if row_index % 2 else "row_even",),

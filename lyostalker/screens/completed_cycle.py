@@ -60,7 +60,12 @@ def show_temperature_graph(parent: tk.Misc, cycle: dict) -> None:
         canvas.create_line(left, top, left, bottom, fill="#555")
         canvas.create_line(left, bottom, right, bottom, fill="#555")
 
-        values = [value for record in cycle["records"] for value in record["values"].values()]
+        values = [
+            value
+            for record in cycle["records"]
+            for value in record.get("values", {}).values()
+            if value is not None
+        ]
         if not values:
             return
         low, high = min(values), max(values)
@@ -74,7 +79,7 @@ def show_temperature_graph(parent: tk.Misc, cycle: dict) -> None:
         for index, registrar in enumerate(cycle["registrars"]):
             points = []
             for x_index, record in enumerate(records):
-                value = record["values"].get(registrar["mac"])
+                value = record.get("values", {}).get(registrar["mac"])
                 if value is None:
                     continue
                 x = left + (right - left) * x_index / max(1, len(records) - 1)

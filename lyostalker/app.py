@@ -2,9 +2,10 @@
 
 import queue
 import csv
+import math
 import sqlite3
 import tkinter as tk
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from uuid import uuid4
@@ -15,6 +16,7 @@ from lyostalker.config import (
     COM_PORT,
     MAX_HISTORY_RECORDS,
     OFFLINE_TIMEOUT_SECONDS,
+    PRESSURE_OFFLINE_TIMEOUT_SECONDS,
     RECORD_INTERVAL_SECONDS,
     UI_REFRESH_MS,
 )
@@ -25,6 +27,7 @@ from lyostalker.models import (
     CycleSeriesDraft,
     HistoryRecord,
     LoggerDevice,
+    PressureDevice,
 )
 from lyostalker.screens.completed_cycle import CompletedCycleScreen, show_temperature_graph
 from lyostalker.screens.components import UserBadge
@@ -32,7 +35,7 @@ from lyostalker.screens.cycle_review import CycleReviewScreen
 from lyostalker.screens.load_info import LoadInfoScreen
 from lyostalker.screens.logger_selection import LoggerSelectionScreen
 from lyostalker.screens.main_menu import MainMenuScreen
-from lyostalker.screens.monitor import ADD_COLUMN, MonitorScreen
+from lyostalker.screens.monitor import ADD_COLUMN, PRESSURE_PREFIX, MonitorScreen
 from lyostalker.screens.welcome import PasswordSetupDialog, WelcomeScreen
 from lyostalker.screens.account_management import AccountManagementScreen
 from lyostalker.screens.audit_trail import AuditTrailScreen
@@ -66,8 +69,10 @@ class LyoStalkerApp:
         self.serial_reader = SerialReader(COM_PORT, BAUD_RATE, self.technical_log)
 
         self.devices: dict[str, LoggerDevice] = {}
+        self.pressure_devices: dict[str, PressureDevice] = {}
         self.history: list[HistoryRecord] = []
         self.selected_macs: list[str] = []
+        self.selected_pressure_ids: list[str] = []
         self.logger_placements: dict[str, dict] = {}
         self.pending_load: CycleDraft | None = None
         self.metadata: CycleMetadata | None = None
@@ -87,6 +92,11 @@ class LyoStalkerApp:
         self.authenticated_user: AuthenticatedUser | None = None
         self.recovery_cycle_available = False
         self._logger_states: dict[str, str] = {}
+        self._pressure_states: dict[str, str] = {}
+        self.pressure_discovery_hint = "Очікується відповідь PCG-750 через RS-232."
+        self._interval_temperature_values: dict[str, float] = {}
+        self._interval_pressure_values: dict[str, float] = {}
+        self._next_record_at: datetime | None = None
 
         self._configure_root()
         self.welcome_screen = WelcomeScreen(root, self.login, self.account_service.login_options())
@@ -710,10 +720,13 @@ class LyoStalkerApp:
             self.devices.clear()
             self._logger_states.clear()
             self.selected_macs.clear()
+            self.selected_pressure_ids.clear()
             self.logger_placements.clear()
             self.logger_screen.reset_configuration()
         self.logger_screen.clear_validation_error()
         self.serial_reader.start()
+        self.pressure_discovery_hint = "Запитую ідентифікацію PCG-750 через ESP32…"
+        self.serial_reader.send_command({"command": "identify_pressure"})
         self.logger_search_active = True
         self.logger_screen.begin_search()
         self.show_screen(self.logger_screen)
@@ -723,7 +736,7 @@ class LyoStalkerApp:
         if not self.running or not self.logger_search_active or self.current_screen is not self.logger_screen:
             self.scan_after = None
             return
-        self.logger_screen.update_devices(self.devices, self.sensor_label, self._logger_status)
+        self.logger_screen.update_devices(self.devices, self.sensor_label, self._logger_status, self.pressure_devices, self._pressure_status, self.pressure_discovery_hint)
         self.scan_after = self.root.after(500, self._scan_tick)
 
     def stop_logger_search(self) -> None:
@@ -744,9 +757,9 @@ class LyoStalkerApp:
         if self.pending_load is None:
             self.logger_screen.show_validation_error("Спочатку введіть відомості про завантаження.")
             return
-        selected, placements = self.logger_screen.get_selection()
-        if not selected:
-            self.logger_screen.show_validation_error("Оберіть щонайменше один регістратор.")
+        selected, placements, selected_pressure = self.logger_screen.get_selection()
+        if not selected and not selected_pressure:
+            self.logger_screen.show_validation_error("Оберіть щонайменше один регістратор або датчик тиску.")
             return
         invalid = []
         for mac in selected:
@@ -759,9 +772,10 @@ class LyoStalkerApp:
             )
             return
         self.selected_macs = selected
+        self.selected_pressure_ids = selected_pressure
         self.logger_placements = placements
         self.stop_logger_search()
-        self.cycle_review_screen.set_configuration(self.pending_load, self._review_logger_rows())
+        self.cycle_review_screen.set_configuration(self.pending_load, self._review_logger_rows(), self._review_pressure_rows())
         self.show_screen(self.cycle_review_screen)
         self._refresh_review_logger_statuses()
 
@@ -779,14 +793,32 @@ class LyoStalkerApp:
 
     def _refresh_review_logger_statuses(self) -> None:
         self.cycle_review_screen.update_device_statuses(
-            {mac: self._logger_status(mac) for mac in self.selected_macs}
+            {mac: self._logger_status(mac) for mac in self.selected_macs},
+            {serial: self._pressure_status(serial) for serial in self.selected_pressure_ids},
+            {
+                serial: (
+                    "—" if self.pressure_devices.get(serial) is None or self.pressure_devices[serial].pressure_mbar is None
+                    else f"{self.pressure_devices[serial].pressure_mbar:.4f} mbar"
+                )
+                for serial in self.selected_pressure_ids
+            },
         )
+
+    def _review_pressure_rows(self) -> list[dict]:
+        rows = []
+        for serial in self.selected_pressure_ids:
+            device = self.pressure_devices.get(serial)
+            pressure = "—" if device is None or device.pressure_mbar is None else f"{device.pressure_mbar:.4f} mbar"
+            label = (device.model or device.product or "Varian PCG-750") if device else "Varian PCG-750"
+            identity = "серійний номер не визначено" if serial == "unknown" else f"№ {serial}"
+            rows.append({"serial_number": serial, "label": f"{label} · {identity}", "pressure": pressure, "status": self._pressure_status(serial)})
+        return rows
 
     def start_measurement(self) -> None:
         if self.pending_load is None:
             return
-        if not self.selected_macs:
-            self.cycle_review_screen.show_validation_error("Не обрано жодного реєстратора. Поверніться до вибору пристроїв.")
+        if not self.selected_macs and not self.selected_pressure_ids:
+            self.cycle_review_screen.show_validation_error("Не обрано жодного вимірювального пристрою. Поверніться до їх вибору.")
             return
         invalid_assignment = [
             self.sensor_label(mac)
@@ -809,6 +841,17 @@ class LyoStalkerApp:
             self.cycle_review_screen.show_validation_error(
                 "Немає зв’язку з обраними реєстраторами: " + ", ".join(unavailable)
                 + ". Перевірте пристрої або поверніться до їх вибору."
+            )
+            return
+        unavailable_pressure = [
+            serial for serial in self.selected_pressure_ids
+            if serial not in self.pressure_devices or self._pressure_status(serial) != "У мережі"
+        ]
+        if unavailable_pressure:
+            self._refresh_review_logger_statuses()
+            self.cycle_review_screen.show_validation_error(
+                "Немає актуальних показань датчика тиску: " + ", ".join(unavailable_pressure)
+                + ". Перевірте з’єднання RS-232 або поверніться до вибору пристроїв."
             )
             return
         if not self._ensure_journal_healthy():
@@ -849,6 +892,7 @@ class LyoStalkerApp:
             "started_at": started_at.isoformat(timespec="seconds"),
             "series": series_records,
             "registrars": self._cycle_registrars(),
+            "pressure_sensors": self._cycle_pressure_sensors(),
             "records": [],
         }
         try:
@@ -876,6 +920,7 @@ class LyoStalkerApp:
                     "product": metadata.product,
                     "series": [{"batch": item["batch"], "quantity": item["quantity"]} for item in series_records],
                     "registrars": [registrar["mac"] for registrar in cycle["registrars"]],
+                    "pressure_sensors": [sensor["serial_number"] for sensor in cycle["pressure_sensors"]],
                 },
                 strict=True,
             )
@@ -896,8 +941,11 @@ class LyoStalkerApp:
         self.measurement_active = True
         self.history.clear()
         self.current_record_time = None
+        self._interval_temperature_values.clear()
+        self._interval_pressure_values.clear()
+        self._next_record_at = started_at + timedelta(seconds=RECORD_INTERVAL_SECONDS)
         self.load_info_screen.set_cycle_id(cycle_id)
-        self.monitor_screen.set_selected_loggers(self.selected_macs)
+        self.monitor_screen.set_selected_loggers(self.selected_macs, self.selected_pressure_ids)
         self.monitor_screen.set_cycle(
             self.metadata.to_dict(),
             self.started_at,
@@ -919,6 +967,20 @@ class LyoStalkerApp:
             for mac in self.selected_macs
         ]
 
+    def _cycle_pressure_sensors(self) -> list[dict]:
+        result = []
+        for serial in self.selected_pressure_ids:
+            device = self.pressure_devices.get(serial, PressureDevice(serial_number=serial))
+            result.append({
+                "serial_number": serial,
+                "product": device.product,
+                "manufacturer": device.manufacturer,
+                "model": device.model,
+                "software_version": device.software_version,
+                "label": device.model or device.product or "Varian PCG-750",
+            })
+        return result
+
     def stop_measurement(self) -> None:
         if not self.measurement_active or self.started_at is None or self.metadata is None:
             return
@@ -930,8 +992,9 @@ class LyoStalkerApp:
             "finished_at": self.finished_at.isoformat(timespec="seconds"),
             "series": [series.copy() for series in self.series_records],
             "registrars": self._cycle_registrars(),
+            "pressure_sensors": self._cycle_pressure_sensors(),
             "records": [
-                {"time": record.time.isoformat(timespec="seconds"), "values": record.values.copy()}
+                {"time": record.time.isoformat(timespec="seconds"), "values": record.values.copy(), "pressures": record.pressures.copy()}
                 for record in self.history
             ],
         }
@@ -993,18 +1056,32 @@ class LyoStalkerApp:
             ("Час завершення", finished.strftime("%H:%M:%S")),
             ("Тривалість процесу", duration),
             ("Кількість регістраторів", str(len(self.completed_cycle["registrars"]))),
+            ("Кількість датчиків тиску", str(len(self.completed_cycle.get("pressure_sensors", [])))),
             ("Кількість записів", str(len(self.completed_cycle["records"]))),
         ])
         temperatures = [
             value
             for record in self.completed_cycle["records"]
             for value in record["values"].values()
+            if value is not None
         ]
         if temperatures:
             values.extend([
                 ("Мінімальна температура", f"{min(temperatures):.1f} °C"),
                 ("Максимальна температура", f"{max(temperatures):.1f} °C"),
                 ("Середня температура", f"{sum(temperatures) / len(temperatures):.1f} °C"),
+            ])
+        pressures = [
+            value
+            for record in self.completed_cycle["records"]
+            for value in record.get("pressures", {}).values()
+            if value is not None
+        ]
+        if pressures:
+            values.extend([
+                ("Мінімальний тиск", f"{min(pressures):.4f} mbar"),
+                ("Максимальний тиск", f"{max(pressures):.4f} mbar"),
+                ("Середній тиск", f"{sum(pressures) / len(pressures):.4f} mbar"),
             ])
         return values
 
@@ -1091,6 +1168,70 @@ class LyoStalkerApp:
 
     def _process_message(self, message: dict) -> None:
         message_type = message.get("type")
+        if message_type == "pressure_transaction" and message.get("pid") == 221:
+            rx_bytes = int(message.get("rx_bytes", 0) or 0)
+            tx_hex = str(message.get("tx_hex") or "")
+            rx_hex = str(message.get("rx_hex") or "—")
+            crc = "так" if message.get("crc_ok") is True else "ні"
+            self.pressure_discovery_hint = (
+                f"PCG-750 PID 221 · TX {tx_hex} · RX {rx_bytes} байт ({rx_hex}) · CRC: {crc}"
+            )
+            return
+        if message_type == "pressure_probe":
+            if message.get("reading_ok") is True:
+                try:
+                    pressure = float(message.get("pressure_mbar"))
+                    response_bytes = int(message.get("response_bytes", 0))
+                    self.pressure_discovery_hint = (
+                        f"PCG-750: PID 221 відповів · {pressure:.6f} mbar · RX: {response_bytes} байт. "
+                        "Серійний номер поки не отримано."
+                    )
+                except (TypeError, ValueError):
+                    self.pressure_discovery_hint = "PCG-750 відповів на PID 221, але значення тиску некоректне."
+            else:
+                try:
+                    response_bytes = int(message.get("response_bytes", 0))
+                    request_bytes = int(message.get("request_bytes", 0))
+                    request_hex = str(message.get("request_hex") or "")
+                except (TypeError, ValueError):
+                    response_bytes, request_bytes, request_hex = 0, 0, ""
+                self.pressure_discovery_hint = (
+                    f"PCG-750: PID 221 також не відповів · RX: {response_bytes} байт · "
+                    f"TX: {request_bytes}/11 байт · {request_hex}"
+                )
+            return
+        if message_type == "pressure_discovery":
+            if message.get("detected") is True:
+                serial = str(message.get("serial_number") or "").strip()
+                self.pressure_discovery_hint = f"PCG-750 відповів на RS-232 · серійний номер {serial}. Отримую ідентифікацію…"
+            else:
+                error_messages = {
+                    1: "відповідь не надійшла за 1,5 с",
+                    2: "отримано неповний пакет",
+                    3: "помилка CRC",
+                    4: "неочікуваний тип відповіді",
+                    5: "у відповіді інший PID",
+                    6: "невідповідна довжина пакета",
+                    7: "невідповідна довжина даних серійного номера",
+                }
+                try:
+                    error_code = int(message.get("error_code", 0))
+                    response_bytes = int(message.get("response_bytes", 0))
+                    request_pid = int(message.get("request_pid", 0))
+                    request_bytes = int(message.get("request_bytes", 0))
+                    request_hex = str(message.get("request_hex") or "")
+                except (TypeError, ValueError):
+                    error_code, response_bytes = 0, 0
+                    request_pid, request_bytes, request_hex = 0, 0, ""
+                reason = error_messages.get(error_code, "невідома помилка відповіді")
+                self.pressure_discovery_hint = (
+                    f"PCG-750: {reason} · RX: {response_bytes} байт · "
+                    f"PID {request_pid}, TX: {request_bytes}/11 байт · {request_hex}"
+                )
+            return
+        if message_type in {"pressure_identification", "pressure_reading"}:
+            self._process_pressure_message(message)
+            return
         if message_type == "connection":
             new_status = "Підключено" if message.get("connected") else "Немає підключення"
             if new_status != self.com_status:
@@ -1140,10 +1281,94 @@ class LyoStalkerApp:
         device.rssi = message.get("rssi")
         device.last_seen = datetime.now()
         device.packets += 1
-        if temperature is not None:
+        if temperature is not None and math.isfinite(temperature):
             device.temperature = temperature
+            device.temperature_seen_at = device.last_seen
+            if self.measurement_active and mac in self.selected_macs:
+                self._interval_temperature_values[mac] = temperature
         if voltage is not None:
             device.voltage = voltage
+
+    def _process_pressure_message(self, message: dict) -> None:
+        serial = str(message.get("serial_number") or "").strip()
+        if not serial:
+            return
+        # The receiver currently supports one PCG on UART2. Its provisional
+        # identity must not create a second device when PID 207 succeeds.
+        if serial == "unknown":
+            if message.get("reading_ok") is not True:
+                return
+            if any(key != "unknown" for key in self.pressure_devices):
+                return
+        elif not serial.isdecimal() or int(serial) == 0:
+            return
+        elif message.get("type") == "pressure_reading" and message.get("reading_ok") is not True and serial not in self.pressure_devices:
+            return
+        elif message.get("type") == "pressure_identification" or message.get("reading_ok") is True:
+            old = self.pressure_devices.pop("unknown", None)
+            if old is not None:
+                old.serial_number = serial
+                self.pressure_devices.setdefault(serial, old)
+                if "unknown" in self.selected_pressure_ids:
+                    self.selected_pressure_ids = [serial if key == "unknown" else key for key in self.selected_pressure_ids]
+                if "unknown" in self._interval_pressure_values:
+                    self._interval_pressure_values[serial] = self._interval_pressure_values.pop("unknown")
+                self._pressure_states.pop("unknown", None)
+            for key in list(self.pressure_devices):
+                if key != serial:
+                    del self.pressure_devices[key]
+                    self._pressure_states.pop(key, None)
+        device = self.pressure_devices.setdefault(serial, PressureDevice(serial_number=serial))
+        now = datetime.now()
+        if message.get("type") == "pressure_identification":
+            self.pressure_discovery_hint = f"Знайдено PCG-750 · серійний номер {serial}."
+            for field in ("product", "manufacturer", "model", "software_version"):
+                value = message.get(field)
+                if isinstance(value, str):
+                    setattr(device, field, value.strip())
+            return
+
+        device.last_attempt_at = now
+        reading_ok = message.get("reading_ok") is True
+        raw_value = message.get("pressure_mbar")
+        try:
+            pressure = float(raw_value)
+        except (TypeError, ValueError):
+            pressure = math.nan
+        if reading_ok and math.isfinite(pressure):
+            device.pressure_mbar = pressure
+            device.last_response_at = now
+            device.last_valid_at = now
+            device.last_reading_ok = True
+            device.readings += 1
+            if serial == "unknown":
+                self.pressure_discovery_hint = "Отримую показання тиску PCG-750; серійний номер ще не визначено."
+            if self.measurement_active and serial in self.selected_pressure_ids:
+                self._interval_pressure_values[serial] = pressure
+        else:
+            device.last_reading_ok = False
+
+    def _pressure_status(self, serial: str) -> str:
+        device = self.pressure_devices.get(serial)
+        if device is None or device.last_valid_at is None:
+            status = "Очікування"
+        elif (datetime.now() - device.last_valid_at).total_seconds() > PRESSURE_OFFLINE_TIMEOUT_SECONDS:
+            status = "Не в мережі"
+        else:
+            status = "У мережі"
+        old_status = self._pressure_states.get(serial)
+        if old_status in {"У мережі", "Не в мережі"} and status in {"У мережі", "Не в мережі"} and status != old_status:
+            self._record_event(
+                category="DEVICE",
+                event_type="pressure_connection_lost" if status == "Не в мережі" else "pressure_connection_restored",
+                description=f"Зв’язок із датчиком тиску PCG-750 № {serial} {'втрачено' if status == 'Не в мережі' else 'відновлено'}.",
+                object_type="pressure_sensor", object_id=serial,
+                outcome="WARNING" if status == "Не в мережі" else "SUCCESS",
+                details={"old_status": old_status, "new_status": status, "cycle_id": self.metadata.cycle_id if self.metadata else None},
+                system_actor=True,
+            )
+        self._pressure_states[serial] = status
+        return status
 
     def _schedule_update(self) -> None:
         if self.running:
@@ -1155,8 +1380,8 @@ class LyoStalkerApp:
             return
         self._process_messages()
         if self.logger_search_active and self.current_screen is self.logger_screen:
-            self.logger_screen.update_devices(self.devices, self.sensor_label, self._logger_status)
-        elif self.current_screen is self.cycle_review_screen and self.selected_macs:
+            self.logger_screen.update_devices(self.devices, self.sensor_label, self._logger_status, self.pressure_devices, self._pressure_status, self.pressure_discovery_hint)
+        elif self.current_screen is self.cycle_review_screen and (self.selected_macs or self.selected_pressure_ids):
             self._refresh_review_logger_statuses()
         if self.measurement_active:
             self._check_record_interval()
@@ -1164,39 +1389,22 @@ class LyoStalkerApp:
         self._schedule_update()
 
     def _check_record_interval(self) -> None:
-        if not self.selected_macs:
+        if not self.selected_macs and not self.selected_pressure_ids:
             return
         now = datetime.now()
-        record_time = now.replace(
-            second=(now.second // RECORD_INTERVAL_SECONDS) * RECORD_INTERVAL_SECONDS,
-            microsecond=0,
-        )
-        if self.current_record_time is None:
-            if not self._all_selected_loggers_ready():
-                return
-            self.current_record_time = record_time
-            self._create_snapshot(record_time)
+        if self._next_record_at is None:
+            self._next_record_at = now.replace(microsecond=0) + timedelta(seconds=RECORD_INTERVAL_SECONDS)
             return
-        if self.current_record_time != record_time:
-            self.current_record_time = record_time
-            self._create_snapshot(record_time)
-
-    def _all_selected_loggers_ready(self) -> bool:
-        return bool(self.selected_macs) and all(
-            mac in self.devices and self.devices[mac].temperature is not None
-            for mac in self.selected_macs
-        )
+        while now >= self._next_record_at:
+            self._create_snapshot(self._next_record_at)
+            self._next_record_at += timedelta(seconds=RECORD_INTERVAL_SECONDS)
 
     def _create_snapshot(self, record_time: datetime) -> None:
-        values: dict[str, float] = {}
-        for mac in self.selected_macs:
-            device = self.devices.get(mac)
-            if device is None:
-                continue
-            temperature = device.temperature
-            if temperature is not None:
-                values[mac] = temperature
-        self.history.append(HistoryRecord(record_time, values))
+        values = {mac: self._interval_temperature_values.get(mac) for mac in self.selected_macs}
+        pressures = {serial: self._interval_pressure_values.get(serial) for serial in self.selected_pressure_ids}
+        self.history.append(HistoryRecord(record_time, values, pressures))
+        self._interval_temperature_values.clear()
+        self._interval_pressure_values.clear()
         while len(self.history) > MAX_HISTORY_RECORDS:
             self.history.pop(0)
 
@@ -1213,6 +1421,12 @@ class LyoStalkerApp:
             in_product = "У продукті" if placement.get("in_product") else "Не в продукті"
             status = self._logger_status(mac)
             header_texts[mac] = "\n".join([serial_label, rssi, voltage, in_product, status])
+        for serial in self.selected_pressure_ids:
+            device = self.pressure_devices.get(serial, PressureDevice(serial_number=serial))
+            status = self._pressure_status(serial)
+            label = device.model or device.product or "Varian PCG-750"
+            identity = "серійний номер не визначено" if serial == "unknown" else f"№ {serial}"
+            header_texts[PRESSURE_PREFIX + serial] = f"{label} · {identity}\nТиск (mbar)\n{status}"
 
         now = datetime.now()
         live_values = [now.strftime("%d.%m.%Y"), now.strftime("%H:%M:%S")]
@@ -1223,13 +1437,19 @@ class LyoStalkerApp:
             else:
                 live_values.append(f"{device.temperature:.1f} °C")
         live_values.append("")
+        for serial in self.selected_pressure_ids:
+            device = self.pressure_devices.get(serial)
+            if device is None or device.pressure_mbar is None or self._pressure_status(serial) != "У мережі":
+                live_values.append("Очікування")
+            else:
+                live_values.append(f"{device.pressure_mbar:.4f} mbar")
         self.monitor_screen.render(
             header_texts,
             self.history,
             live_values,
             f"ESP32: {self.esp32_status}    COM: {self.com_status}    Порт: {COM_PORT}",
             (
-                f"Регістраторів: {len(self.selected_macs)}    Записів: {len(self.history)}    "
+                f"Регістраторів: {len(self.selected_macs)}    Датчиків тиску: {len(self.selected_pressure_ids)}    Записів: {len(self.history)}    "
                 f"Інтервал запису: {RECORD_INTERVAL_SECONDS} с"
             ),
         )

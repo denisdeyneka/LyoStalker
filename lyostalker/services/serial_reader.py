@@ -18,6 +18,7 @@ class SerialReader:
         self.baud_rate = baud_rate
         self.technical_log = technical_log
         self.messages: queue.Queue[dict] = queue.Queue()
+        self._commands: queue.Queue[dict] = queue.Queue()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -30,6 +31,20 @@ class SerialReader:
 
     def stop(self) -> None:
         self._stop_event.set()
+
+    def send_command(self, command: dict) -> None:
+        """Queue a JSON command for the ESP32 on the shared USB serial link."""
+        self._commands.put(command)
+
+    def _send_pending_commands(self, connection: serial.Serial) -> None:
+        while True:
+            try:
+                command = self._commands.get_nowait()
+            except queue.Empty:
+                return
+            payload = json.dumps(command, ensure_ascii=True, separators=(",", ":")) + "\n"
+            connection.write(payload.encode("ascii"))
+            connection.flush()
 
     def _read_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -48,6 +63,7 @@ class SerialReader:
                         continue
                     if isinstance(message, dict):
                         self.messages.put(message)
+                        self._send_pending_commands(connection)
             except serial.SerialException as error:
                 error_ref = self.technical_log.error("Serial receiver connection failed", error) if self.technical_log else None
                 self.messages.put({"type": "connection", "connected": False, "technical_ref": error_ref, "error_type": "serial"})

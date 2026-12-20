@@ -12,7 +12,23 @@ class LoggerDevice:
     voltage: float | None = None
     rssi: int | None = None
     last_seen: datetime | None = None
+    temperature_seen_at: datetime | None = None
     packets: int = 0
+
+
+@dataclass
+class PressureDevice:
+    serial_number: str
+    product: str = ""
+    manufacturer: str = ""
+    model: str = ""
+    software_version: str = ""
+    pressure_mbar: float | None = None
+    last_response_at: datetime | None = None
+    last_attempt_at: datetime | None = None
+    last_valid_at: datetime | None = None
+    last_reading_ok: bool = False
+    readings: int = 0
 
 
 @dataclass
@@ -25,7 +41,8 @@ class LoggerPlacement:
 @dataclass
 class HistoryRecord:
     time: datetime
-    values: dict[str, float] = field(default_factory=dict)
+    values: dict[str, float | None] = field(default_factory=dict)
+    pressures: dict[str, float | None] = field(default_factory=dict)
 
 
 @dataclass
