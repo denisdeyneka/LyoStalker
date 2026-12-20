@@ -6,6 +6,20 @@ from datetime import datetime
 from pathlib import Path
 
 
+class CycleRows:
+    """Reiterable view of stored samples without loading the whole cycle."""
+
+    def __init__(self, store, cycle_id):
+        self.store = store
+        self.cycle_id = cycle_id
+
+    def __len__(self):
+        return self.store.db.execute("SELECT COUNT(*) FROM samples WHERE cycle_id=?", (self.cycle_id,)).fetchone()[0]
+
+    def __iter__(self):
+        return self.store.iter_rows(self.cycle_id)
+
+
 class HistoryStore:
     def __init__(self, directory: Path):
         directory.mkdir(parents=True, exist_ok=True)
@@ -101,10 +115,21 @@ class HistoryStore:
         return [{"time": t, "values": json.loads(v), "pressures": json.loads(p)} for t, v, p in rows]
 
     def iter_rows(self, cycle_id: str):
-        offset = 0
-        while page := self.rows(cycle_id, 1000, offset):
-            yield from page
-            offset += len(page)
+        last = ""
+        end = self.db.execute("SELECT MAX(time) FROM samples WHERE cycle_id=?", (cycle_id,)).fetchone()[0]
+        if end is None:
+            return
+        while True:
+            page = self.db.execute(
+                "SELECT time, values_json, pressures_json FROM samples "
+                "WHERE cycle_id=? AND time>? AND time<=? ORDER BY time LIMIT 1000",
+                (cycle_id, last, end),
+            ).fetchall()
+            if not page:
+                return
+            for stamp, values, pressures in page:
+                yield {"time": stamp, "values": json.loads(values), "pressures": json.loads(pressures)}
+            last = page[-1][0]
 
     def resume(self, cycle_id: str, when: str) -> None:
         with self.db:

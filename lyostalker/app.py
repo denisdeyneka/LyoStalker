@@ -46,7 +46,7 @@ from lyostalker.screens.account_management import AccountManagementScreen
 from lyostalker.screens.audit_trail import AuditTrailScreen
 from lyostalker.services.ble_protocol import decode_packet
 from lyostalker.services.cycle_storage import CycleStorage
-from lyostalker.services.history_store import HistoryStore
+from lyostalker.services.history_store import HistoryStore, CycleRows
 from lyostalker.services.audit_export import write_csv as write_audit_csv, write_pdf as write_audit_pdf
 from lyostalker.services.audit_log import AuditAccessError, AuditIntegrityError, AuditLog
 from lyostalker.services.serial_reader import SerialReader
@@ -410,7 +410,7 @@ class LyoStalkerApp:
 
     def _archive_cycle(self, cycle_id: str) -> dict:
         cycle = self.storage.details(cycle_id)
-        cycle["records"] = self.storage.rows(cycle_id)
+        cycle["records"] = CycleRows(self.storage, cycle_id)
         if not cycle.get("finished_at"):
             cycle["snapshot_at"] = datetime.now().isoformat(timespec="seconds")
         return cycle
@@ -1280,7 +1280,7 @@ class LyoStalkerApp:
             return
         self.finished_at = datetime.now()
         self.measurement_active = False
-        stored_records = self.storage.rows(self.metadata.cycle_id)
+        stored_records = CycleRows(self.storage, self.metadata.cycle_id)
         original = self.storage.details(self.metadata.cycle_id)
         cycle = {
             "metadata": self.metadata.to_dict(),
@@ -1312,7 +1312,7 @@ class LyoStalkerApp:
                 description="Моніторинг циклу штатно завершено.",
                 object_type="cycle", object_id=self.metadata.cycle_id,
                 details={
-                    "record_count": len(self.history),
+                    "record_count": len(stored_records),
                     "product": self.metadata.product,
                     "series": [{"batch": item["batch"], "quantity": item["quantity"]} for item in self.series_records],
                 },
@@ -1370,7 +1370,7 @@ class LyoStalkerApp:
         if not self.measurement_active or self.metadata is None or self.started_at is None:
             return None
         cycle = self.storage.details(self.metadata.cycle_id)
-        cycle["records"] = self.storage.rows(self.metadata.cycle_id)
+        cycle["records"] = CycleRows(self.storage, self.metadata.cycle_id)
         cycle["snapshot_at"] = datetime.now().isoformat(timespec="seconds")
         return cycle
 
@@ -1409,27 +1409,22 @@ class LyoStalkerApp:
             ("Кількість датчиків тиску", str(len(cycle.get("pressure_sensors", [])))),
             ("Кількість записів", str(len(cycle["records"]))),
         ])
-        temperatures = [
-            value
-            for record in cycle["records"]
-            for value in record["values"].values()
-            if value is not None
-        ]
-        if temperatures:
+        extrema = {}
+        for record in cycle["records"]:
+            for kind in ("values", "pressures"):
+                for value in record.get(kind, {}).values():
+                    if value is not None:
+                        low, high = extrema.get(kind, (value, value))
+                        extrema[kind] = (min(low, value), max(high, value))
+        if "values" in extrema:
             values.extend([
-                ("Мінімальна температура", f"{min(temperatures):.1f} °C"),
-                ("Максимальна температура", f"{max(temperatures):.1f} °C"),
+                ("Мінімальна температура", f"{extrema['values'][0]:.1f} °C"),
+                ("Максимальна температура", f"{extrema['values'][1]:.1f} °C"),
             ])
-        pressures = [
-            value
-            for record in cycle["records"]
-            for value in record.get("pressures", {}).values()
-            if value is not None
-        ]
-        if pressures:
+        if "pressures" in extrema:
             values.extend([
-                ("Мінімальний тиск", f"{min(pressures):.4f} mbar"),
-                ("Максимальний тиск", f"{max(pressures):.4f} mbar"),
+                ("Мінімальний тиск", f"{extrema['pressures'][0]:.4f} mbar"),
+                ("Максимальний тиск", f"{extrema['pressures'][1]:.4f} mbar"),
             ])
         return values
 
@@ -1515,7 +1510,7 @@ class LyoStalkerApp:
         )
 
     def _process_messages(self) -> None:
-        while True:
+        for _ in range(512):
             try:
                 message = self.serial_reader.messages.get_nowait()
             except queue.Empty:

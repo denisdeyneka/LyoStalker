@@ -200,6 +200,21 @@ class MonitorScreen(ttk.Frame):
     ) -> None:
         self.header_canvas.set_headers(header_texts)
         self.live_header.set_headers(header_texts)
+        if self._rendered_records and self._last_record is not None and (
+            self._rendered_records > len(history) or
+            history[self._rendered_records - 1] is not self._last_record
+        ):
+            # The in-memory window may have advanced after reaching its limit.
+            previous_index = next((i for i, record in enumerate(history) if record is self._last_record), None)
+            if previous_index is not None:
+                children = self.tree_history.get_children()
+                drop = self._rendered_records - previous_index - 1
+                if drop > 0:
+                    self.tree_history.delete(*children[:drop])
+                self._rendered_records = previous_index + 1
+            else:
+                self.tree_history.delete(*self.tree_history.get_children())
+                self._rendered_records = 0
         if self._rendered_records > len(history) or (
             self._rendered_records and history[self._rendered_records - 1] is not self._last_record
         ):

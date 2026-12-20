@@ -13,5 +13,5 @@ RECORD_INTERVAL_OPTIONS = {
     "1 хв": 60, "5 хв": 300, "15 хв": 900, "30 хв": 1800,
     "1 год": 3600, "1,5 год": 5400, "2 год": 7200,
 }
-MAX_HISTORY_RECORDS = 8640
+MAX_HISTORY_RECORDS = 500
 
