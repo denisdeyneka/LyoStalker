@@ -1147,7 +1147,7 @@ class LyoStalkerApp:
             "records": stored_records,
         }
         self.completed_cycle = cycle
-        save_error: OSError | None = None
+        save_error: OSError | sqlite3.Error | None = None
         try:
             self.storage.save_cycle(cycle)
         except (OSError, sqlite3.Error) as error:
